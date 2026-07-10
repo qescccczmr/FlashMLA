@@ -15,7 +15,13 @@ namespace sm90::fwd {
 
 using namespace cute;
 
-template<int D_QK, bool HAVE_TOPK_LENGTH>
+template<
+    int D_QK,
+    bool HAVE_TOPK_LENGTH,
+    bool ASSUME_INDICES_VALID = false,
+    bool PREFIX_PRIVATE_CHUNK = false,
+    int H_Q_STATIC = 0
+>
 class KernelTemplate {
 public:
 

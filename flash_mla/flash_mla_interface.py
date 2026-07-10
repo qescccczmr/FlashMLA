@@ -211,6 +211,57 @@ def flash_mla_sparse_fwd(
     return results
 
 
+def flash_mla_sparse_prefix_cache_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    shared_topk: int,
+    sm_scale: float,
+    d_v: int = 512,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    check_shared_indices: bool = False,
+    query_chunk_size: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Sparse prefill API for prefix-cache-like batches.
+
+    Args:
+        q: [s_q, h_q, d_qk], bfloat16.
+        kv: [s_kv, 1, d_qk], bfloat16.
+        indices: [s_q, 1, shared_topk + private_topk], int32. The first
+            shared_topk entries must be the same shared-prefix KV indices for
+            every query. The remaining entries are per-query private KV indices.
+        shared_topk: Number of leading indices that belong to the shared prefix.
+        query_chunk_size: If positive, private indices after shared_topk are
+            assumed to be identical within each query chunk of this size.
+        sm_scale/d_v/attn_sink/topk_length: Same meaning as flash_mla_sparse_fwd.
+
+    The split is handled inside the CUDA sparse prefill kernel. The leading
+    shared_topk indices are loaded from the common prefix row; the remaining
+    private indices are loaded from each q row. Softmax accumulation and output
+    remain fused inside the kernel.
+    """
+    if check_shared_indices:
+        s_q = q.shape[0]
+        shared_indices = indices[0, 0, :shared_topk]
+        expected = shared_indices.view(1, 1, shared_topk).expand(s_q, 1, shared_topk)
+        if not torch.equal(indices[:, :, :shared_topk], expected):
+            raise ValueError("leading shared_topk indices are not identical across q")
+        if query_chunk_size > 0:
+            if s_q % query_chunk_size != 0:
+                raise ValueError("s_q must be divisible by query_chunk_size")
+            private = indices[:, :, shared_topk:]
+            for begin in range(0, s_q, query_chunk_size):
+                first = private[begin:begin + 1]
+                chunk = private[begin:begin + query_chunk_size]
+                if not torch.equal(chunk, first.expand_as(chunk)):
+                    raise ValueError("private indices are not identical within query_chunk_size")
+    return flash_mla_cuda.sparse_prefill_prefix_cache_fwd(
+        q, kv, indices, shared_topk, sm_scale, d_v, attn_sink, topk_length, query_chunk_size
+    )
+
+
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,

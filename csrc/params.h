@@ -144,6 +144,8 @@ struct GetDecodeSchedMetaParams {
 
 struct SparseAttnFwdParams {
     int s_q, s_kv, h_q, h_kv, d_qk, d_v, topk;
+    int shared_topk;   // Leading topk entries shared across q rows. 0 disables prefix-cache mode.
+    int prefix_q_per_request;  // >0 means private topk entries are shared within each request-sized q chunk.
     float sm_scale, sm_scale_div_log2;
 
     // Input tensors

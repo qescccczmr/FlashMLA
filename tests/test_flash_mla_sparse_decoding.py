@@ -1,3 +1,4 @@
+import argparse
 import time
 import dataclasses
 from typing import Tuple, List, Dict, Optional
@@ -126,6 +127,23 @@ def gen_testcase() -> List[RawTestParam]:
     return correctness_cases + corner_cases + performance_cases
 
 
+def gen_classic_decode_sq1_testcase() -> List[RawTestParam]:
+    return [
+        RawTestParam(
+            b=2,
+            h_q=128,
+            s_q=1,
+            h_kv=1,
+            s_kv=32768,
+            is_varlen=True,
+            topk=2048,
+            d_qk=576,
+            check_correctness=True,
+            num_runs=0,
+        )
+    ]
+
+
 @dataclasses.dataclass
 class Result:
     is_correct: bool
@@ -234,6 +252,26 @@ def test_flash_mla(p: TestParam) -> Result:
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--classic-decode-sq1",
+        action="store_true",
+        help="Run one V3.2/DSA-style sparse decode testcase with s_q=1.",
+    )
+    parser.add_argument(
+        "--case-index",
+        type=int,
+        default=None,
+        help="Run only one testcase from the generated testcase list by 0-based index.",
+    )
+    parser.add_argument(
+        "--max-cases",
+        type=int,
+        default=None,
+        help="Run only the first N testcases after optional filtering.",
+    )
+    args = parser.parse_args()
+
     dtype = torch.bfloat16
     device = torch.device("cuda:0")
     torch.set_default_dtype(dtype)
@@ -242,7 +280,11 @@ def main():
     torch.set_float32_matmul_precision('high')
     torch.set_num_threads(32)
 
-    raw_testcases = gen_testcase()
+    raw_testcases = gen_classic_decode_sq1_testcase() if args.classic_decode_sq1 else gen_testcase()
+    if args.case_index is not None:
+        raw_testcases = [raw_testcases[args.case_index]]
+    if args.max_cases is not None:
+        raw_testcases = raw_testcases[:args.max_cases]
     testcases = [t.to_test_param() for t in raw_testcases]
 
     print(f"{kk.colors['CYAN_BG']}{len(testcases)} testcases to run{kk.colors['CLEAR']}")

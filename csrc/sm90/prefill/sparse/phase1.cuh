@@ -39,12 +39,22 @@ void tma_bulk_reduce_add(void const* src_ptr, void* dst_ptr, int32_t store_bytes
                      : "memory");
 }
 
-template<int D_QK, bool HAVE_TOPK_LENGTH>
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool ASSUME_INDICES_VALID, bool PREFIX_PRIVATE_CHUNK, int H_Q_STATIC>
 template<typename TMAParams>
-__device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttnFwdParams &params, const TMAParams &tma_params) {
+__device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, ASSUME_INDICES_VALID, PREFIX_PRIVATE_CHUNK, H_Q_STATIC>::devfunc(const SparseAttnFwdParams &params, const TMAParams &tma_params) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)) || (defined(__CLION_IDE__) || defined(__VSCODE_IDE__))
-    const int q_h_idx = blockIdx.x % (params.h_q/B_H);
-    const int s_q_idx = blockIdx.x / (params.h_q/B_H);
+    int q_h_idx, s_q_idx;
+    if constexpr (H_Q_STATIC == 64) {
+        q_h_idx = 0;
+        s_q_idx = blockIdx.x;
+    } else if constexpr (H_Q_STATIC == 128) {
+        q_h_idx = blockIdx.x & 1;
+        s_q_idx = blockIdx.x >> 1;
+    } else {
+        const int q_h_blocks = params.h_q / B_H;
+        q_h_idx = blockIdx.x % q_h_blocks;
+        s_q_idx = blockIdx.x / q_h_blocks;
+    }
     const int warpgroup_idx = cutlass::canonical_warp_group_idx();
     const int warp_idx = cutlass::canonical_warp_idx_sync();
     const int idx_in_warpgroup = threadIdx.x % 128;
@@ -71,7 +81,9 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             plan.bar_k1_free[i].init(128);
             plan.bar_k1_ready[i].init(128);
         }
-        plan.bar_is_kv_valid_ready.init(16);
+        if constexpr (!ASSUME_INDICES_VALID) {
+            plan.bar_is_kv_valid_ready.init(16);
+        }
         fence_barrier_init();
     }
 
@@ -79,6 +91,7 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
     
     const int topk_length = HAVE_TOPK_LENGTH ? __ldg(params.topk_length + s_q_idx) : params.topk;
     const int num_topk_blocks = HAVE_TOPK_LENGTH ? ku::ceil_div(topk_length, (int)B_TOPK) : (int)((unsigned int)params.topk/(unsigned int)B_TOPK);
+    static_assert(!(ASSUME_INDICES_VALID && HAVE_TOPK_LENGTH));
 
     if (warpgroup_idx == 0 || warpgroup_idx == 1) {
         cutlass::arch::warpgroup_reg_alloc<216>();
@@ -117,6 +130,9 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
         };
 
         auto mask_rP = [&](auto warpgroup_idx) {
+            if constexpr (ASSUME_INDICES_VALID) {
+                return;
+            }
             constexpr bool IS_WG1 = std::is_same_v<decltype(warpgroup_idx), Warpgroup1>;
             plan.bar_is_kv_valid_ready.wait(cur_bar_wait_phase);
             CUTE_UNROLL
@@ -131,7 +147,9 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
         };
 
         auto online_softmax_and_rescale_o = [&](auto warpgroup_idx) {
-            plan.bar_is_kv_valid_ready.wait(cur_bar_wait_phase);
+            if constexpr (!ASSUME_INDICES_VALID) {
+                plan.bar_is_kv_valid_ready.wait(cur_bar_wait_phase);
+            }
             constexpr bool IS_WG1 = std::is_same_v<decltype(warpgroup_idx), Warpgroup1>;
             const float scale = params.sm_scale_div_log2;
             float r_sM[2];
@@ -204,8 +222,10 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             for (int i = 0; i < 2; ++i) {
                 float attn_sink = params.attn_sink == nullptr ? -CUDART_INF_F : params.attn_sink[q_h_idx*B_H + get_AorC_row_idx(i, idx_in_warpgroup)]*CUDART_L2E_F;
                 scale_factors[i] = 1.0f / (rL[i] + exp2f(attn_sink - rM[i]));
-                if (rL[i] == 0.0f)
-                    scale_factors[i] = 0.0f;    // The output should be 0 whatever attn_sink is
+                if constexpr (!ASSUME_INDICES_VALID) {
+                    if (rL[i] == 0.0f)
+                        scale_factors[i] = 0.0f;    // The output should be 0 whatever attn_sink is
+                }
             }
 
             Tensor sO = make_tensor(make_smem_ptr(plan.q_o.o.data() + warpgroup_idx*B_H*(D_V/2)), SmemLayoutOTiles<4>{});
@@ -254,7 +274,6 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             }
             cute::tma_store_arrive();
         };
-
 
         if (warpgroup_idx == 0) {
             // Warpgroup 0
@@ -444,9 +463,14 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             if (idx_in_warpgroup%4 == 0) {
                 for (int row = 0; row < 2; ++row) {
                     int real_row = get_AorC_row_idx(row, idx_in_warpgroup);
-                    bool is_no_valid_tokens = rL[row] == 0.0f;
-                    plan.final_max_logits[real_row] = is_no_valid_tokens ? -INFINITY : rM[row]*CUDART_LN2_F;
-                    plan.final_lse[real_row] = is_no_valid_tokens ? +INFINITY : logf(rL[row]) + rM[row]*CUDART_LN2_F;
+                    if constexpr (ASSUME_INDICES_VALID) {
+                        plan.final_max_logits[real_row] = rM[row]*CUDART_LN2_F;
+                        plan.final_lse[real_row] = logf(rL[row]) + rM[row]*CUDART_LN2_F;
+                    } else {
+                        bool is_no_valid_tokens = rL[row] == 0.0f;
+                        plan.final_max_logits[real_row] = is_no_valid_tokens ? -INFINITY : rM[row]*CUDART_LN2_F;
+                        plan.final_lse[real_row] = is_no_valid_tokens ? +INFINITY : logf(rL[row]) + rM[row]*CUDART_LN2_F;
+                    }
                 }
                 fence_view_async_shared();
             }
@@ -467,7 +491,15 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
         constexpr int NUM_ROWS_PER_GROUP = B_TOPK / NUM_GROUPS;
         int idx_in_group = idx_in_warpgroup % GROUP_SIZE;
         int group_idx = idx_in_warpgroup / GROUP_SIZE;
-        int* gIndices = params.indices + s_q_idx*params.stride_indices_s_q;   // [topk]
+        int private_indices_s_q_idx = s_q_idx;
+        if constexpr (PREFIX_PRIVATE_CHUNK) {
+            int chunk = params.prefix_q_per_request;
+            private_indices_s_q_idx = (chunk & (chunk - 1)) == 0
+                ? (s_q_idx & ~(chunk - 1))
+                : (s_q_idx / chunk) * chunk;
+        }
+        int* gIndices = params.indices + private_indices_s_q_idx*params.stride_indices_s_q;   // [topk]
+        int* gSharedIndices = params.indices;   // The leading shared_topk entries are common to all q rows in prefix-cache mode.
 
         bf16* my_sKV_base = &(make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{})(group_idx, idx_in_group*8));
         bf16* my_gKV_base = params.kv + idx_in_group*8;
@@ -479,19 +511,27 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             for (int buf_idx = 0; buf_idx < 2; ++buf_idx) {
                 CUTE_UNROLL
                 for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
-                    int offs = (block_idx+buf_idx)*B_TOPK + local_row*NUM_GROUPS + group_idx;
-                    int t = __ldg(gIndices + offs);
+                    int offs = (block_idx + buf_idx)*B_TOPK + local_row*NUM_GROUPS + group_idx;
+                    int t = (params.shared_topk > 0 && offs < params.shared_topk)
+                        ? __ldg(gSharedIndices + offs)
+                        : __ldg(gIndices + offs);
                     token_indices[buf_idx][local_row] = t*(int64_t)params.stride_kv_s_kv;   // We mult it with params.stride_kv_s_kv here since it's faster
-                    bool is_cur_token_valid = t >= 0 && t < params.s_kv;
-                    if constexpr (HAVE_TOPK_LENGTH) {
-                        is_cur_token_valid &= offs < topk_length;
+                    bool is_cur_token_valid = true;
+                    if constexpr (!ASSUME_INDICES_VALID) {
+                        is_cur_token_valid = t >= 0 && t < params.s_kv;
+                        if constexpr (HAVE_TOPK_LENGTH) {
+                            is_cur_token_valid &= offs < topk_length;
+                        }
+                        is_token_valid[buf_idx][local_row] = is_cur_token_valid;
                     }
-                    is_token_valid[buf_idx][local_row] = is_cur_token_valid;
                 }
             }
         };
         
-        int64_t cache_policy = createpolicy_evict_last();
+        int64_t cache_policy = 0;
+        if constexpr (!ASSUME_INDICES_VALID) {
+            cache_policy = createpolicy_evict_last();
+        }
         auto copy_tiles = [&](int block_idx, int buf_idx, int tile_start, int tile_end) {
             // Copy some K/V tiles from global memory to shared memory
             // A tile has a shape of 64 (B_TOPK) x 64
@@ -502,12 +542,20 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
                 int64_t token_index = token_indices[buf_idx][local_row];
                 CUTE_UNROLL
                 for (int tile_idx = tile_start; tile_idx < tile_end; ++tile_idx) {
-                    cp_async_cacheglobal_l2_prefetch_256B(
-                        my_gKV_base + token_index + tile_idx*64,
-                        my_sKV_base + (buf_idx*B_TOPK*D_K + tile_idx*(B_TOPK*64) + local_row*NUM_GROUPS*64),
-                        is_token_valid[buf_idx][local_row],
-                        cache_policy
+                    bf16* src = my_gKV_base + token_index + tile_idx*64;
+                    bf16* dst = my_sKV_base + (
+                        buf_idx*B_TOPK*D_K + tile_idx*(B_TOPK*64) + local_row*NUM_GROUPS*64
                     );
+                    if constexpr (ASSUME_INDICES_VALID) {
+                        cp_async_cacheglobal_l2_prefetch_256B(src, dst);
+                    } else {
+                        cp_async_cacheglobal_l2_prefetch_256B(
+                            src,
+                            dst,
+                            is_token_valid[buf_idx][local_row],
+                            cache_policy
+                        );
+                    }
                 }
             }
         };
@@ -518,39 +566,42 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
 
         int cur_bar_wait_phase = 1;
 
+        auto copy_tiles_and_commit = [&](int block_idx, int buf_idx, int tile_start, int tile_end, transac_bar_t &ready_bar) {
+            copy_tiles(block_idx, buf_idx, tile_start, tile_end);
+            commit_to_mbar(ready_bar);
+        };
+
         CUTE_NO_UNROLL
         for (int block_idx = 0; block_idx < num_topk_blocks; block_idx += 2) {
             load_token_indices(block_idx);
 
             // V0L
             plan.bar_k0_free[0].wait(cur_bar_wait_phase);
-            copy_tiles(block_idx+0, 0, 0, 4);
-            commit_to_mbar(plan.bar_k0_ready[0]);
+            copy_tiles_and_commit(block_idx+0, 0, 0, 4, plan.bar_k0_ready[0]);
 
             // V1R
             plan.bar_k1_free[1].wait(cur_bar_wait_phase);
-            copy_tiles(block_idx+1, 1, 4, D_K/64);
-            commit_to_mbar(plan.bar_k1_ready[1]);
+            copy_tiles_and_commit(block_idx+1, 1, 4, D_K/64, plan.bar_k1_ready[1]);
             
             // V0R
             plan.bar_k0_free[1].wait(cur_bar_wait_phase);
-            copy_tiles(block_idx+0, 0, 4, D_K/64);
-            commit_to_mbar(plan.bar_k0_ready[1]);
+            copy_tiles_and_commit(block_idx+0, 0, 4, D_K/64, plan.bar_k0_ready[1]);
 
             // V1L
             plan.bar_k1_free[0].wait(cur_bar_wait_phase);
-            copy_tiles(block_idx+1, 1, 0, 4);
-            commit_to_mbar(plan.bar_k1_ready[0]);
+            copy_tiles_and_commit(block_idx+1, 1, 0, 4, plan.bar_k1_ready[0]);
 
             // Valid mask
             // NOTE: V1R's finish implies maskings of the last round have finished
-            if (idx_in_group == 0) {
-                CUTE_UNROLL
-                for (int buf_idx = 0; buf_idx < 2; ++buf_idx)
+            if constexpr (!ASSUME_INDICES_VALID) {
+                if (idx_in_group == 0) {
                     CUTE_UNROLL
-                    for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row)
-                        plan.is_kv_valid[buf_idx][local_row*NUM_GROUPS+group_idx] = is_token_valid[buf_idx][local_row];
-                plan.bar_is_kv_valid_ready.arrive();
+                    for (int buf_idx = 0; buf_idx < 2; ++buf_idx)
+                        CUTE_UNROLL
+                        for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row)
+                            plan.is_kv_valid[buf_idx][local_row*NUM_GROUPS+group_idx] = is_token_valid[buf_idx][local_row];
+                    plan.bar_is_kv_valid_ready.arrive();
+                }
             }
 
             cur_bar_wait_phase ^= 1;
@@ -566,17 +617,22 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
 }
 
 template<typename Kernel, typename TMAParams>
-__global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 1)
+__global__ void __launch_bounds__(Kernel::NUM_THREADS, 1)
 sparse_attn_fwd_kernel(__grid_constant__ const SparseAttnFwdParams params, __grid_constant__ const TMAParams tma_params) {
     Kernel::devfunc(params, tma_params);
 }
 
-template<int D_QK, bool HAVE_TOPK_LENGTH>
-void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::run(const SparseAttnFwdParams &params) {
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool ASSUME_INDICES_VALID, bool PREFIX_PRIVATE_CHUNK, int H_Q_STATIC>
+void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, ASSUME_INDICES_VALID, PREFIX_PRIVATE_CHUNK, H_Q_STATIC>::run(const SparseAttnFwdParams &params) {
     KU_ASSERT(params.h_kv == 1);
     KU_ASSERT(params.topk % (2*B_TOPK) == 0);   // To save some boundry checkings
     KU_ASSERT(params.topk > 0);
     KU_ASSERT(params.h_q % B_H == 0);
+    static_assert(H_Q_STATIC == 0 || H_Q_STATIC == 64 || H_Q_STATIC == 128);
+    static_assert(!PREFIX_PRIVATE_CHUNK || ASSUME_INDICES_VALID);
+    if constexpr (H_Q_STATIC != 0) {
+        KU_ASSERT(params.h_q == H_Q_STATIC);
+    }
 
     auto shape_Q = make_shape(params.h_q, params.d_qk, params.s_q);
     auto tma_Q = cute::make_tma_copy(
@@ -620,7 +676,8 @@ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::run(const SparseAttnFwdParams &para
         shape_Q, tma_Q,
         tensor_map_O
     };
-    auto kernel = &sparse_attn_fwd_kernel<KernelTemplate<D_QK, HAVE_TOPK_LENGTH>, decltype(tma_params)>;
+    using Kernel = KernelTemplate<D_QK, HAVE_TOPK_LENGTH, ASSUME_INDICES_VALID, PREFIX_PRIVATE_CHUNK, H_Q_STATIC>;
+    auto kernel = &sparse_attn_fwd_kernel<Kernel, decltype(tma_params)>;
 
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
@@ -640,7 +697,17 @@ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::run(const SparseAttnFwdParams &para
 
 template<int D_QK, bool HAVE_TOPK_LENGTH>
 void run_fwd_phase1_kernel(const SparseAttnFwdParams& params) {
-    KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::run(params);
+    KernelTemplate<D_QK, HAVE_TOPK_LENGTH, false, false>::run(params);
+}
+
+template<int D_QK, int H_Q_STATIC>
+void run_fwd_prefix_valid_phase1_kernel(const SparseAttnFwdParams& params) {
+    KernelTemplate<D_QK, false, true, false, H_Q_STATIC>::run(params);
+}
+
+template<int D_QK, int H_Q_STATIC>
+void run_fwd_prefix_valid_chunk_phase1_kernel(const SparseAttnFwdParams& params) {
+    KernelTemplate<D_QK, false, true, true, H_Q_STATIC>::run(params);
 }
 
 }

@@ -65,6 +65,7 @@ ext_modules.append(
         sources=[
             # API
             "csrc/api/api.cpp",
+            "csrc/api/prefix_merge.cu",
 
             # Misc kernels for decoding
             "csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu",

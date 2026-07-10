@@ -467,12 +467,19 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             MainloopArgs args = get_cur_req_info(batch_idx);
             int* gIndices = params.indices + batch_idx*params.stride_indices_b + s_q_idx*params.stride_indices_s_q; // (topk) : (1)
             int* gExtraIndices = params.extra_indices + batch_idx*params.stride_extra_indices_b + s_q_idx*params.stride_extra_indices_s_q; // (extra_topk) : (1)
+            auto load_duplicated_token_index = [&](const int* index_ptr) {
+                int token_index = 0;
+                if (lane_idx / 8 == 0) {
+                    token_index = __ldg(index_ptr);
+                }
+                return __shfl_sync(0xffffffff, token_index, lane_idx % 8);
+            };
             
             int nxt_token_indexs[NUM_TOKENS_PER_THREAD];
             CUTE_UNROLL
             for (int round = 0; round < NUM_TOKENS_PER_THREAD; ++round) {
                 if (MODEL_TYPE == ModelType::V32 || args.start_block_idx < args.num_orig_kv_blocks)
-                    nxt_token_indexs[round] = __ldg(gIndices + args.start_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + round*NUM_TOKENS_PER_ROUND + my_token_idx_base);
+                    nxt_token_indexs[round] = load_duplicated_token_index(gIndices + args.start_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + round*NUM_TOKENS_PER_ROUND + my_token_idx_base);
             }
 
             struct IsOrigBlock {};
@@ -517,15 +524,15 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     if constexpr (!IS_EXTRA_BLOCK) {
                         token_index = nxt_token_indexs[round];
                         if (block_idx+1 != (MODEL_TYPE == ModelType::V32 ? args.end_block_idx : args.num_orig_kv_blocks))
-                            nxt_token_indexs[round] = __ldg(gIndices + (block_idx+1)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                            nxt_token_indexs[round] = load_duplicated_token_index(gIndices + (block_idx+1)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                     } else {
                         if constexpr (IS_FIRST_EXTRA_BLOCK) {
-                            token_index = __ldg(gExtraIndices + (block_idx-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                            token_index = load_duplicated_token_index(gExtraIndices + (block_idx-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                         } else {
                             token_index = nxt_token_indexs[round];
                         }
                         if (block_idx+1 != args.end_block_idx)
-                            nxt_token_indexs[round] = __ldg(gExtraIndices + (block_idx+1-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                            nxt_token_indexs[round] = load_duplicated_token_index(gExtraIndices + (block_idx+1-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                     }
                     
                     if constexpr (MODEL_TYPE == ModelType::MODEL1) {
@@ -564,6 +571,20 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     // Wait for the nope buffer to be available
                     if (round == 0) {
                         plan.bar_k_avail[buf_idx].wait((bar_phase_k>>buf_idx&1)^1);
+                    }
+                    if constexpr (CLUSTER_SIZE == 1) {
+                        // Reuse the token index this producer lane already loaded.
+                        // The old path reread indices_base below only to fill the
+                        // validity mask consumed by scale_softmax. For the head64
+                        // SM90 kernel there is no peer CTA, so one lane per token can
+                        // publish the mask directly after the K buffer is available.
+                        if (lane_idx / 8 == 0) {
+                            bool is_valid = token_index != -1;
+                            if constexpr (MODEL_TYPE == ModelType::MODEL1) {
+                                is_valid = is_valid && rel_block_idx*TOPK_BLOCK_SIZE + my_token_idx < topk_length;
+                            }
+                            plan.is_kv_valid[buf_idx][my_token_idx] = is_valid;
+                        }
                     }
                     
                     if (CLUSTER_SIZE == 2 && round == 0 && idx_in_warpgroup == 0) {
@@ -625,20 +646,24 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
 
                 fence_view_async_shared();
 
-                if (idx_in_warpgroup < 32) {
-                    // We put this after fence_view_async_shared() since this won't be read by async proxy
-                    auto is_index_valid = [&](int index, int offset_within_thread) -> bool {
-                        if constexpr (MODEL_TYPE == ModelType::V32) {
-                            return index != -1;
-                        } else {
-                            return index != -1 && rel_block_idx*TOPK_BLOCK_SIZE + lane_idx*2 + offset_within_thread < topk_length;
-                        }
-                    };
-                    int2 indices = __ldg((int2*)(indices_base + lane_idx*2));
-                    *(char2*)(&plan.is_kv_valid[buf_idx][lane_idx*2]) = {
-                        is_index_valid(indices.x, 0),
-                        is_index_valid(indices.y, 1)
-                    };
+                if constexpr (CLUSTER_SIZE == 2) {
+                    if (idx_in_warpgroup < 32) {
+                        // Each CTA in the head128 clustered kernel needs a full local
+                        // validity mask. Keep the original compact load here because
+                        // the producer lanes only own half of the topk tile per CTA.
+                        auto is_index_valid = [&](int index, int offset_within_thread) -> bool {
+                            if constexpr (MODEL_TYPE == ModelType::V32) {
+                                return index != -1;
+                            } else {
+                                return index != -1 && rel_block_idx*TOPK_BLOCK_SIZE + lane_idx*2 + offset_within_thread < topk_length;
+                            }
+                        };
+                        int2 indices = __ldg((int2*)(indices_base + lane_idx*2));
+                        *(char2*)(&plan.is_kv_valid[buf_idx][lane_idx*2]) = {
+                            is_index_valid(indices.x, 0),
+                            is_index_valid(indices.y, 1)
+                        };
+                    }
                 }
 
                 // Signal the barrier

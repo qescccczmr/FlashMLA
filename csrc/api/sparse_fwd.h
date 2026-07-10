@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdlib>
+
 #include "common.h"
+#include "prefix_merge.h"
 
 #include "params.h"
 
@@ -26,6 +29,11 @@ class FwdImplBase : public ImplBase<
     FwdFeatures
 > {};
 
+static inline bool enable_prefix_split_merge_sparse_prefill() {
+    const char* value = std::getenv("FLASH_MLA_ENABLE_PREFIX_SPLIT_MERGE");
+    return value != nullptr && (value[0] == '1' || value[0] == 'y' || value[0] == 'Y' || value[0] == 't' || value[0] == 'T');
+}
+
 class Fwd_Sm90_Impl : public FwdImplBase {
     DECLARE_SUPPORTED_FEATURES(
         FwdFeatures::HEAD_64,
@@ -41,7 +49,17 @@ protected:
     void run_(const SparseAttnFwdParams &params, const std::vector<FeatureT> &required_features) override {
         DISPATCH_HEAD_DIM(params.d_qk, HEAD_DIM_QK, [&]() {
             DISPATCH_BOOLEAN_FLAG(params.topk_length != nullptr, HAVE_TOPK_LENGTH, [&]() {
-                sm90::fwd::run_fwd_phase1_kernel<HEAD_DIM_QK, HAVE_TOPK_LENGTH>(params);
+                if ((params.shared_topk > 0 || params.prefix_q_per_request > 0) && params.topk_length == nullptr) {
+                    DISPATCH_NUM_HEADS(params.h_q, H_Q, [&]() {
+                        if (params.prefix_q_per_request > 0) {
+                            sm90::fwd::run_fwd_prefix_valid_chunk_phase1_kernel<HEAD_DIM_QK, H_Q>(params);
+                        } else {
+                            sm90::fwd::run_fwd_prefix_valid_phase1_kernel<HEAD_DIM_QK, H_Q>(params);
+                        }
+                    });
+                } else {
+                    sm90::fwd::run_fwd_phase1_kernel<HEAD_DIM_QK, HAVE_TOPK_LENGTH>(params);
+                }
             });
         });
     }
@@ -105,7 +123,9 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
     float sm_scale,
     int d_v,
     const std::optional<at::Tensor> &attn_sink,
-    const std::optional<at::Tensor> &topk_length
+    const std::optional<at::Tensor> &topk_length,
+    int shared_topk = 0,
+    int prefix_q_per_request = 0
 ) {
     using bf16 = cutlass::bfloat16_t;
     
@@ -130,6 +150,10 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
 
     TORCH_CHECK(d_qk == 576 || d_qk == 512, "Invalid d_qk: ", d_qk);
     TORCH_CHECK(d_v == 512, "Invalid d_v", d_v);
+    TORCH_CHECK(shared_topk >= 0 && shared_topk <= topk, "Invalid shared_topk: ", shared_topk, " for topk: ", topk);
+    TORCH_CHECK(prefix_q_per_request >= 0, "prefix_q_per_request must be non-negative, got: ", prefix_q_per_request);
+    TORCH_CHECK(prefix_q_per_request == 0 || !have_topk_length, "prefix_q_per_request does not support topk_length");
+    TORCH_CHECK(prefix_q_per_request == 0 || s_q % prefix_q_per_request == 0, "s_q must be divisible by prefix_q_per_request, got s_q=", s_q, ", prefix_q_per_request=", prefix_q_per_request);
     
     KU_CHECK_DEVICE(q);
     KU_CHECK_DEVICE(kv);
@@ -168,6 +192,8 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
 
     SparseAttnFwdParams params = {
         s_q, s_kv, h_q, h_kv, d_qk, d_v, topk,
+        shared_topk,
+        prefix_q_per_request,
         sm_scale, sm_scale * LOG_2_E,
 
         (bf16*)q.data_ptr(),
@@ -240,4 +266,89 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
     }
 
     return {out, max_logits, lse};
+}
+
+static std::vector<at::Tensor> sparse_attn_prefill_regular_interface(
+    const at::Tensor &q,
+    const at::Tensor &kv,
+    const at::Tensor &indices,
+    float sm_scale,
+    int d_v,
+    const std::optional<at::Tensor> &attn_sink,
+    const std::optional<at::Tensor> &topk_length
+) {
+    return sparse_attn_prefill_interface(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length, 0, 0
+    );
+}
+
+static std::vector<at::Tensor> sparse_attn_prefill_prefix_cache_split_merge_interface(
+    const at::Tensor &q,
+    const at::Tensor &kv,
+    const at::Tensor &indices,
+    int shared_topk,
+    float sm_scale,
+    int d_v,
+    const std::optional<at::Tensor> &attn_sink,
+    int prefix_q_per_request
+) {
+    const int topk = indices.size(2);
+    const int private_topk = topk - shared_topk;
+    TORCH_CHECK(shared_topk > 0 && private_topk > 0, "split-merge prefix cache expects non-empty shared/private topk");
+    TORCH_CHECK(shared_topk % 128 == 0, "split-merge prefix cache currently expects shared_topk to be a multiple of 128");
+    TORCH_CHECK(private_topk % 128 == 0, "split-merge prefix cache currently expects private_topk to be a multiple of 128");
+
+    auto shared_indices = indices.slice(2, 0, shared_topk);
+    auto private_indices = indices.slice(2, shared_topk, topk);
+    std::optional<at::Tensor> no_tensor = std::nullopt;
+
+    // Partial calls intentionally omit attn_sink. Sink contributes to the final
+    // output denominator but not to the returned token-only max/lse.
+    std::vector<at::Tensor> shared = sparse_attn_prefill_interface(
+        q, kv, shared_indices, sm_scale, d_v, no_tensor, no_tensor, shared_topk, 0
+    );
+    std::vector<at::Tensor> private_part = sparse_attn_prefill_interface(
+        q, kv, private_indices, sm_scale, d_v, no_tensor, no_tensor, 0, prefix_q_per_request
+    );
+
+    at::Tensor out = torch::empty_like(shared[0]);
+    at::Tensor max_logits = torch::empty_like(shared[1]);
+    at::Tensor lse = torch::empty_like(shared[2]);
+    run_prefix_partial_merge(
+        shared[0], shared[1], shared[2],
+        private_part[0], private_part[1], private_part[2],
+        attn_sink,
+        out, max_logits, lse
+    );
+    return {out, max_logits, lse};
+}
+
+static std::vector<at::Tensor> sparse_attn_prefill_prefix_cache_interface(
+    const at::Tensor &q,
+    const at::Tensor &kv,
+    const at::Tensor &indices,
+    int shared_topk,
+    float sm_scale,
+    int d_v,
+    const std::optional<at::Tensor> &attn_sink,
+    const std::optional<at::Tensor> &topk_length,
+    int prefix_q_per_request = 0
+) {
+    int topk = indices.size(2);
+    int private_topk = topk - shared_topk;
+    if (
+        enable_prefix_split_merge_sparse_prefill() &&
+        !topk_length.has_value() &&
+        shared_topk > 0 &&
+        private_topk > 0 &&
+        shared_topk % 128 == 0 &&
+        private_topk % 128 == 0
+    ) {
+        return sparse_attn_prefill_prefix_cache_split_merge_interface(
+            q, kv, indices, shared_topk, sm_scale, d_v, attn_sink, prefix_q_per_request
+        );
+    }
+    return sparse_attn_prefill_interface(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length, shared_topk, prefix_q_per_request
+    );
 }

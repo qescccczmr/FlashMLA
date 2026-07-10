@@ -1,5 +1,6 @@
 import time
 import sys
+import argparse
 
 import torch
 import kernelkit as kk
@@ -11,7 +12,11 @@ import ref
 _counter = kk.Counter()
 
 @torch.inference_mode()
-def run_test(p: TestParam) -> bool:
+def run_test(
+    p: TestParam,
+    use_prefix_cache_api: bool = False,
+    use_cuda_event_bench: bool = False,
+) -> bool:
     if p.seed == -1:
         global _counter
         p.seed = _counter.next()
@@ -21,9 +26,12 @@ def run_test(p: TestParam) -> bool:
     torch.cuda.empty_cache()
 
     t = lib.generate_testcase(p)
+    lib.print_prefix_cache_batch_stats(p, t)
     torch.cuda.synchronize()
     
     def run_prefill():
+        if use_prefix_cache_api and p.prefix_cache is not None:
+            return lib.run_flash_mla_sparse_prefix_cache_fwd(p, t, False)
         return lib.run_flash_mla_sparse_fwd(p, t, False)
     
     prefill_ans_out, prefill_ans_max_logits, prefill_ans_lse = run_prefill()
@@ -31,10 +39,14 @@ def run_test(p: TestParam) -> bool:
 
     if p.num_runs > 0:
         flops_and_mem_vol = lib.count_flop_and_mem_vol(p, t)
-        prefill_ans_time = kk.bench_kineto(run_prefill, num_tests=p.num_runs).get_kernel_time("sparse_attn_fwd")
+        if use_prefix_cache_api or use_cuda_event_bench:
+            prefill_ans_time = kk.bench_by_cuda_events(run_prefill, num_warmups_each=3, num_runs_each=p.num_runs)
+        else:
+            prefill_ans_time = kk.bench_kineto(run_prefill, num_tests=p.num_runs).get_kernel_time("sparse_attn_fwd")
         prefill_flops = flops_and_mem_vol.fwd_flop/prefill_ans_time/1e12
         prefill_mem_bw = flops_and_mem_vol.fwd_mem_vol/prefill_ans_time/1e12
-        print(f"Prefill:  {prefill_ans_time*1e6:4.0f} us, {prefill_flops:6.1f} TFlops, {prefill_mem_bw:4.2f} TBps")
+        bench_label = "Prefill e2e" if use_prefix_cache_api or use_cuda_event_bench else "Prefill"
+        print(f"{bench_label}:  {prefill_ans_time*1e6:4.0f} us, {prefill_flops:6.1f} TFlops, {prefill_mem_bw:4.2f} TBps")
 
     if p.check_correctness:
         torch.cuda.synchronize()
@@ -53,6 +65,26 @@ def run_test(p: TestParam) -> bool:
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case-index", type=int, default=None, help="Run one generated testcase by 0-based index.")
+    parser.add_argument("--max-cases", type=int, default=None, help="Run only the first N generated testcases.")
+    parser.add_argument(
+        "--prefix-cache-batch",
+        action="store_true",
+        help="Run prefix-cache-like sparse prefill cases with shared prefix KV and per-request private KV.",
+    )
+    parser.add_argument(
+        "--prefix-cache-api",
+        action="store_true",
+        help="Use the split shared-prefix/private sparse prefill API for prefix-cache cases.",
+    )
+    parser.add_argument(
+        "--cuda-event-bench",
+        action="store_true",
+        help="Use CUDA event end-to-end timing instead of Kineto per-kernel timing.",
+    )
+    args = parser.parse_args()
+
     device = torch.device("cuda:0")
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device(device)
@@ -159,14 +191,95 @@ if __name__ == '__main__':
         for s_kv in s_kv_list
     ]
 
-    testcases = correctness_cases + correctness_cases_with_features + corner_cases + performance_cases
+    def prefix_cache_batch_case(
+        *,
+        batch_size: int,
+        q_per_request: int,
+        shared_kv: int,
+        shared_topk: int,
+        private_kv: int,
+        private_topk: int,
+        **kwargs,
+    ) -> TestParam:
+        return TestParam(
+            s_q=batch_size * q_per_request,
+            s_kv=shared_kv + batch_size * private_kv,
+            topk=shared_topk + private_topk,
+            prefix_cache=lib.PrefixCacheBatchConfig(
+                batch_size=batch_size,
+                q_per_request=q_per_request,
+                shared_kv=shared_kv,
+                shared_topk=shared_topk,
+                private_kv=private_kv,
+                private_topk=private_topk,
+            ),
+            **kwargs,
+        )
+
+    prefix_cache_correctness_cases = [
+        prefix_cache_batch_case(
+            batch_size=3,
+            q_per_request=7,
+            shared_kv=257,
+            shared_topk=64,
+            private_kv=96,
+            private_topk=64,
+            h_q=h_q,
+            d_qk=d_qk,
+            num_runs=0,
+        )
+        for d_qk in [512, 576]
+        for h_q in [64, 128]
+    ] + [
+        prefix_cache_batch_case(
+            batch_size=4,
+            q_per_request=8,
+            shared_kv=384,
+            shared_topk=128,
+            private_kv=160,
+            private_topk=128,
+            h_q=h_q,
+            d_qk=d_qk,
+            num_runs=0,
+        )
+        for d_qk in [512, 576]
+        for h_q in [64, 128]
+    ]
+
+    prefix_cache_performance_cases = [
+        prefix_cache_batch_case(
+            batch_size=8,
+            q_per_request=512,
+            shared_kv=32768,
+            shared_topk=1792,
+            private_kv=512,
+            private_topk=256,
+            h_q=128,
+            d_qk=576,
+            have_attn_sink=True,
+            check_correctness=False,
+        )
+    ]
+
+    if args.prefix_cache_batch:
+        testcases = prefix_cache_correctness_cases + prefix_cache_performance_cases
+    else:
+        testcases = correctness_cases + correctness_cases_with_features + prefix_cache_correctness_cases + corner_cases + performance_cases
+    if args.case_index is not None:
+        if args.case_index < 0 or args.case_index >= len(testcases):
+            raise ValueError(f"--case-index must be in [0, {len(testcases)}), got {args.case_index}")
+        testcases = [testcases[args.case_index]]
+    elif args.max_cases is not None:
+        if args.max_cases < 0:
+            raise ValueError(f"--max-cases must be non-negative, got {args.max_cases}")
+        testcases = testcases[:args.max_cases]
 
     is_no_cooldown = lib.is_no_cooldown()
     failed_cases = []
     for test in testcases:
         if test != testcases[0] and test.num_runs > 0 and not is_no_cooldown:
             time.sleep(0.3)
-        is_correct = run_test(test)
+        is_correct = run_test(test, args.prefix_cache_api, args.cuda_event_bench)
         if not is_correct:
             failed_cases.append(test)
     
@@ -177,4 +290,3 @@ if __name__ == '__main__':
         sys.exit(1)
     else:
         print(f"\033[32m\033[1mAll {len(testcases)} cases passed!\033[0m")
-
