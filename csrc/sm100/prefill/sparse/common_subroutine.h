@@ -78,7 +78,8 @@ void retrieve_mask_and_reduce_p(
     int lane_idx,
     auto slot_bar_P_empty_arrival,
     float p_exchange_buf[4][32*NUM_ELEMS_PER_THREAD],
-    float p[NUM_ELEMS_PER_THREAD]
+    float p[NUM_ELEMS_PER_THREAD],
+    uint32_t tmem_lane_base = 0
 ) {
     using namespace cute;
     using cutlass::arch::NamedBarrier;
@@ -86,11 +87,11 @@ void retrieve_mask_and_reduce_p(
 
     float p_peer[NUM_ELEMS_PER_THREAD];
     if (local_warp_idx < 2) {
-        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(TMEM_COL_START, p);
-        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(TMEM_COL_START + NUM_ELEMS_PER_THREAD, p_peer);
+        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(tmem_lane_base + TMEM_COL_START, p);
+        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(tmem_lane_base + TMEM_COL_START + NUM_ELEMS_PER_THREAD, p_peer);
     } else {
-        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(TMEM_COL_START, p_peer);
-        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(TMEM_COL_START + NUM_ELEMS_PER_THREAD, p);
+        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(tmem_lane_base + TMEM_COL_START, p_peer);
+        ku::tmem_ld_32dp32bNx<NUM_ELEMS_PER_THREAD>(tmem_lane_base + TMEM_COL_START + NUM_ELEMS_PER_THREAD, p);
     }
     cutlass::arch::fence_view_async_tmem_load();
     ku::tcgen05_before_thread_sync();
@@ -145,7 +146,8 @@ template<
 >
 CUTE_DEVICE
 void rescale_O(
-    float scale_factor
+    float scale_factor,
+    uint32_t tmem_lane_base = 0
 ) {
     float2 scale_factor_float2 = {scale_factor, scale_factor};
     float2 o[CHUNK_SIZE/2];
@@ -153,7 +155,7 @@ void rescale_O(
     CUTE_UNROLL
     for (int chunk_idx = 0; chunk_idx < (D_V/2)/CHUNK_SIZE; ++chunk_idx) {
         // Load O
-        ku::tmem_ld_32dp32bNx<CHUNK_SIZE>(TMEM_COL_START + chunk_idx*CHUNK_SIZE, o);
+        ku::tmem_ld_32dp32bNx<CHUNK_SIZE>(tmem_lane_base + TMEM_COL_START + chunk_idx*CHUNK_SIZE, o);
         cutlass::arch::fence_view_async_tmem_load();
 
         // Mult
@@ -162,7 +164,7 @@ void rescale_O(
         }
 
         // Store O
-        ku::tmem_st_32dp32bNx<CHUNK_SIZE>(TMEM_COL_START + chunk_idx*CHUNK_SIZE, o);
+        ku::tmem_st_32dp32bNx<CHUNK_SIZE>(tmem_lane_base + TMEM_COL_START + chunk_idx*CHUNK_SIZE, o);
         cutlass::arch::fence_view_async_tmem_store();
     }
 }

@@ -31,6 +31,11 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
     const int idx_in_warpgroup = threadIdx.x % 128;
     const int cta_idx = block_id_in_cluster().x;
 
+    // tcgen05.ld/st address lanes in the high halfword. A 32dp load or
+    // store starts at the calling warp's 32-lane stripe within a warpgroup.
+    // The full-tile MMA and UTCCP instructions still receive column bases.
+    const uint32_t tmem_lane_base = KIMI ? (uint32_t(warp_idx % 4) * 32u << 16) : 0u;
+
     KimiWork work{};
     if constexpr (KIMI) {
         const int row = int(blockIdx.x) / 2;
@@ -263,7 +268,7 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
                 CUTE_UNROLL
                 for (int k = 0; k < (D_V/2)/B_EPI; ++k) {
                     float2 o[B_EPI/2];
-                    ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + k*B_EPI, o);
+                    ku::tmem_ld_32dp32bNx<B_EPI>(tmem_lane_base + tmem_cols::O + k*B_EPI, o);
                     cutlass::arch::fence_view_async_tmem_load();
                     if (k == (D_V/2)/B_EPI-1) {
                         ku::tcgen05_before_thread_sync();
@@ -966,7 +971,8 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
                     lane_idx,
                     [&]() {smem.bar_P_empty.arrive(0u);},
                     smem.P_exchange,
-                    p
+                    p,
+                    tmem_lane_base
                 );
 
                 // Get rowwise max of P
@@ -1009,7 +1015,7 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
                 // Its PV uses ScaleOut::Zero, so no O accumulator exists yet.
                 if (k > args.start_block_idx && should_scale_o) {
                     ku::tcgen05_after_thread_sync();
-                    rescale_O<D_V, 32, tmem_cols::O>(scale_for_old);
+                    rescale_O<D_V, 32, tmem_cols::O>(scale_for_old, tmem_lane_base);
                     ku::tcgen05_before_thread_sync();
                 }
 
