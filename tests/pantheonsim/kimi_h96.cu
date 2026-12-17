@@ -15,7 +15,8 @@
 namespace {
 namespace k = sm100::fwd_for_small_topk::head128;
 using Bf = cutlass::bfloat16_t;
-constexpr int H = 96, D = 576, V = 512, Page = 64, Pitch = 65, Slots = Page * 2;
+constexpr int H = 96, D = 576, V = 512, Page = 64, Pitch = 65;
+constexpr int Pages = 33, Slots = Page * Pages;  // 2048 unique live IDs plus poisoned slot zero
 constexpr float Scale = 0.07216878365f;  // 1/sqrt(192)
 static_assert(sizeof(Bf) == 2 && k::KIMI_RECORD_BYTES == 656);
 
@@ -51,7 +52,7 @@ struct Fixture {
     std::vector<Bf> q, kv;
     std::vector<uint8_t> cache;
 
-    Fixture() : q(H * D), kv(Slots * D), cache(2 * Pitch * 656, 0xff) {
+    Fixture() : q(H * D), kv(Slots * D), cache(Pages * Pitch * 656, 0xff) {
         std::mt19937 gen(31);
         for (auto& x : q) x = Bf((int(gen() % 33) - 16) / 8.f);
         // Construct an independent reference from exactly representable E4M3
@@ -140,10 +141,17 @@ void run(const Fixture& f, bool paged, int capacity, int live) {
     std::printf("Running %s H96 D576 capacity=%d live=%d splits=%d\n",
                 paged ? "paged FP8" : "flat BF16", capacity, live, splits);
     std::vector<int> ids(capacity, 0);
-    for (int i = 0; i < live; ++i)
-        ids[i] = i % 37 == 9 ? -1 : i % 61 == 11 ? Slots : 1 + (i * 47 + 62) % 126;
-    if (live > 1) { ids[0] = 63; ids[1] = 64; }
-    if (live > 128) ids[128] = 127;
+    if (live == 256 || live == 2048) {
+        // 47 is odd, hence a permutation modulo these powers of two.
+        // Keep every slot live and force page jumps on consecutive gathers.
+        for (int i = 0; i < live; ++i) ids[i] = 1 + (i * 47 + 62) % live;
+        std::iter_swap(ids.begin() + 128, std::find(ids.begin(), ids.begin() + live, 127));
+    } else {
+        for (int i = 0; i < live; ++i)
+            ids[i] = i % 37 == 9 ? -1 : i % 61 == 11 ? Slots : 1 + (i * 47 + 62) % 126;
+        if (live > 1) { ids[0] = 63; ids[1] = 64; }
+        if (live > 128) ids[128] = 127;
+    }
 
     Buffer<Bf> q(f.q), kv(f.kv), out(H * V), partial(H * V * splits);
     Buffer<uint8_t> cache(f.cache);
@@ -154,7 +162,7 @@ void run(const Fixture& f, bool paged, int capacity, int live) {
     p.d_qk = D; p.d_v = V; p.topk = capacity;
     p.sm_scale = Scale; p.sm_scale_div_log2 = Scale * 1.44269504089f;
     p.q = q.ptr; p.kv = paged ? nullptr : kv.ptr;
-    p.indices = idx.ptr; p.topk_length = length.ptr;
+    p.indices = idx.ptr; p.topk_length = live == capacity ? nullptr : length.ptr;
     p.stride_q_s_q = H * D; p.stride_q_h_q = D;
     p.stride_kv_s_kv = p.stride_kv_h_kv = D;
     p.stride_indices_s_q = p.stride_indices_h_kv = capacity;
@@ -190,8 +198,10 @@ int main() {
         run(f, true, 64, 63);
         run(f, true, 2048, 0);
         run(f, true, 2048, 129);   // 3 live partitions, 5 empty
+        run(f, true, 2048, 256);   // compact DCP prefix, four full tiles
         run(f, true, 2048, 1025);  // 17 tiles over 8 splits, first uses Q as K stage 2
-        std::puts("PASS Kimi H96 B300 (5 cases)");
+        run(f, true, 2048, 2048);  // no length tensor, four tiles per split wrap the K ring
+        std::puts("PASS Kimi H96 B300 (7 cases)");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());

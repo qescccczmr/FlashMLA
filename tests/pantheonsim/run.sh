@@ -32,4 +32,5 @@ nvcc "${flags[@]}" tests/pantheonsim/kimi_h96.cu "$build/h96.o" -o "$build/kimi_
 VGPU_SASS=1 VGPU_SASS_LOG=1 timeout --kill-after=15s 12m vgpu run --gpu nvidia/b300 "$build/kimi_h96" \
     2>&1 | tee "$build/trace.log"
 # A launcher that swallows an error or skips execution cannot report success.
-grep -Fxq 'PASS Kimi H96 B300 (5 cases)' "$build/trace.log"
+grep -Fq '[vgpu] running SASS:' "$build/trace.log"
+grep -Fxq 'PASS Kimi H96 B300 (7 cases)' "$build/trace.log"

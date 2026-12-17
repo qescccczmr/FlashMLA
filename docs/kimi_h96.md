@@ -113,15 +113,17 @@ as the Torch binding. It skips the binding itself. It compares all 96 heads and 
 with independent CPU attention over BF16 operands with FP64 accumulation.
 Absolute/relative tolerances are 0.015/0.02 for O and 0.002/0.002 for LSE
 and the flat path's peak. Non-finite values fail except for empty-row
-sentinels. The cache has two 64-slot pages with a poisoned record between
-them. Head 95 isolates the last RoPE feature.
+sentinels. The cache has 33 pages of 64 slots, with a poisoned record
+between pages. Head 95 isolates the last RoPE feature.
 
 | Input | Capacity | Live prefix | Coverage |
 | --- | ---: | ---: | --- |
 | Flat BF16 and paged FP8 | 64 | 63 | Single cluster, masked tail, holes and invalid IDs |
 | Paged FP8 | 2048 | 0 | All splits empty, zero O and positive infinity LSE |
 | Paged FP8 | 2048 | 129 | Three active splits and five empty splits |
+| Paged FP8 | 2048 | 256 | Four active splits, 256 distinct local slots |
 | Paged FP8 | 2048 | 1025 | Seventeen tiles, third K stage, rescale and merge |
+| Paged FP8 | 2048 | 2048 | 2048 distinct slots, no lengths, four tiles per split wrap the K ring |
 
 PantheonSim completes some asynchronous operations immediately and its B300
 profile is uncalibrated. This check cannot establish timing, absence of races,
