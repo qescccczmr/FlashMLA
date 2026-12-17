@@ -19,11 +19,11 @@ namespace sm100::fwd_for_small_topk::head128 {
 using namespace cute;
 using FwdMode = SparseAttnFwdMode;
 
-template<FwdMode FWD_MODE, int D_QK>
+template<FwdMode FWD_MODE, int D_QK, bool PAGED_656>
 __device__ void
-KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &params, const TmaParams &tma_params) {
+KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const ArgT &params, const TmaParams &tma_params) {
 #ifdef KERUTILS_ENABLE_SM100A
-    // Grid shape: [2*s_q, 1, 1] for prefilling, [2*s_q, num_sm_parts, 1] for decoding
+    // H96 launches (2*rows, splits, 1), with one static job per cluster.
     // Cluster shape: [2, 1, 1]
     const int warp_idx = cutlass::canonical_warp_idx_sync();
     const int lane_idx = threadIdx.x % 32;
@@ -31,13 +31,38 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
     const int idx_in_warpgroup = threadIdx.x % 128;
     const int cta_idx = block_id_in_cluster().x;
 
+    KimiWork work{};
+    if constexpr (KIMI) {
+        const int row = int(blockIdx.x) / 2;
+        int length_idx = row;
+        if constexpr (PAGED_656) length_idx /= params.rows_per_length;
+        const int length = params.topk_length ? __ldg(params.topk_length + length_idx) : params.topk;
+        work = kimi_work(length, params.topk, int(blockIdx.y), int(gridDim.y));
+        if (work.begin == work.end) {
+            // Uniform across the cluster, before TMEM allocation and all barriers.
+            // The merge ignores +inf partitions, so no partial O write is needed.
+            const int base = (row * int(gridDim.y) + int(blockIdx.y)) * LIVE_HEADS;
+            if (cta_idx == 0 && threadIdx.x < LIVE_HEADS) {
+                params.lse[base + threadIdx.x] = CUDART_INF_F;
+                if constexpr (!PAGED_656) params.max_logits[base + threadIdx.x] = -CUDART_INF_F;
+            }
+            if (gridDim.y == 1) {
+                auto* dst = reinterpret_cast<uint4*>(params.out + size_t(base) * D_V);
+                for (int i = cta_idx * NUM_THREADS + int(threadIdx.x);
+                     i < LIVE_HEADS * D_V / 8; i += 2 * NUM_THREADS)
+                    dst[i] = make_uint4(0, 0, 0, 0);
+            }
+            return;
+        }
+    }
+
     extern __shared__ char wksp_buf[];
     SharedMemoryPlan &smem = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
 
     if (warp_idx == 0 && elect_one_sync()) {
         cute::prefetch_tma_descriptor(&tma_params.tensor_map_q);
         cute::prefetch_tma_descriptor(&tma_params.tensor_map_o);
-        if constexpr (IS_DECODE) {
+        if constexpr (RAW_KV) {
             cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_nope);
             cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_rope);
         } else {
@@ -55,7 +80,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
         smem.bar_S_O_full.init(256);
         smem.bar_li_full.init(H_Q/2);
         smem.bar_li_empty.init(128);
-        if constexpr (FWD_MODE != FwdMode::DecodeWithSplitKV) {
+        if constexpr (!KIMI && FWD_MODE != FwdMode::DecodeWithSplitKV) {
             smem.bar_clc_full.init(1);
             smem.bar_clc_empty.init(NUM_WORKER_THREADS);
         }
@@ -67,15 +92,17 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
     } else if (warp_idx == 3 && elect_one_sync()) {
         CUTE_UNROLL
         for (int i = 0; i < NUM_K_BUFS; ++i) {
-            smem.bar_KV_full[i].init(IS_PREFILL ? 1 : (128/32)*2+1);
+            smem.bar_KV_full[i].init(!RAW_KV ? 1 : (128/32)*2+1);
             smem.bar_KV_empty[i].init(1);
         }
         CUTE_UNROLL
         for (int i = 0; i < NUM_INDEX_BUFS; ++i) {
-            smem.bar_valid_coord_scales_full[i].init(IS_PREFILL ? B_TOPK/8 : 32);
-            smem.bar_valid_coord_scales_empty[i].init(IS_PREFILL ? 128 : (128 + (cta_idx==1) + 2 + 128));
+            // Raw-cache index consumers: 128 softmax lanes, 128 dequant lanes,
+            // two NoPE issuers and (on CTA 1 only) one RoPE issuer.
+            smem.bar_valid_coord_scales_full[i].init(RAW_KV ? 32 : B_TOPK/8);
+            smem.bar_valid_coord_scales_empty[i].init(RAW_KV ? 128 + 128 + 2 + (cta_idx==1) : 128);
         }
-        if constexpr (IS_DECODE) {
+        if constexpr (RAW_KV) {
             CUTE_UNROLL
             for (int i = 0; i < NUM_RAW_K_BUFS; ++i) {
                 smem.bar_raw_KV_full[i].init(1);
@@ -100,7 +127,11 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
 
     auto run_outer_loop = [&](auto loop_body) -> bool {
         int outer_loop_phase = false;
-        if constexpr (FWD_MODE == FwdMode::DecodeWithSplitKV) {
+        if constexpr (KIMI) {
+            OuterloopArgs args{false, 0, int(blockIdx.x)/2, work.begin, work.end, work.length};
+            loop_body(args);
+            return true;
+        } else if constexpr (FWD_MODE == FwdMode::DecodeWithSplitKV) {
             int s_q_idx = blockIdx.x / 2;
             DecodingSchedMeta sched_meta;
             KU_LDG_256(
@@ -154,24 +185,11 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                 int topk_length = params.topk_length != nullptr ? __ldg(params.topk_length + (IS_PREFILL?s_q_idx:batch_idx)) : params.topk;
                 
                 if constexpr (IS_PREFILL) {
-                    int begin = 0;
-                    if constexpr (KIMI) topk_length = max(0, min(topk_length, params.topk));
                     int num_k_blocks = max(cute::ceil_div(topk_length, (int)B_TOPK), 1);
-                    if constexpr (KIMI) {
-                        // A cluster owns a contiguous interval of the live tiles.
-                        // Empty partitions still run one masked tile for the barriers.
-                        begin = num_k_blocks * int(blockIdx.y) / int(gridDim.y);
-                        num_k_blocks = num_k_blocks * (int(blockIdx.y)+1) / int(gridDim.y);
-                        if (begin == num_k_blocks) {
-                            begin = 0;
-                            num_k_blocks = 1;
-                            topk_length = 0;
-                        }
-                    }
                     OuterloopArgs args = {
                         (bool)outer_loop_phase,
                         0, s_q_idx,
-                        begin, num_k_blocks,
+                        0, num_k_blocks,
                         topk_length
                     };
                     loop_body(args);
@@ -192,7 +210,6 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                     loop_body(args);
                 }
 
-                if constexpr (KIMI) return true;  // one static job, no CLC
                 smem.bar_clc_full.wait(outer_loop_phase);
                 next_job = ku::get_clc_query_response<true>(smem.clc_response_obj);
                 smem.bar_clc_empty.arrive(0u);
@@ -236,6 +253,8 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
 
             // Retrieve and store O, and calculate delta := sum(O*dO, dim=-1) if FWD_MODE is Recompute
             smem.bar_tOut_full.wait(args.outer_loop_phase);
+            // Pair the final PV commit/wait with the asynchronous TMEM loads.
+            ku::tcgen05_after_thread_sync();
             if (is_last_o && elect_one_sync()) {
                 cudaTriggerProgrammaticLaunchCompletion();
             }
@@ -247,6 +266,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                     ku::tmem_ld_32dp32bNx<B_EPI>(tmem_cols::O + k*B_EPI, o);
                     cutlass::arch::fence_view_async_tmem_load();
                     if (k == (D_V/2)/B_EPI-1) {
+                        ku::tcgen05_before_thread_sync();
                         smem.bar_tOut_empty.arrive(0u);
                     }
                     CUTE_UNROLL
@@ -290,6 +310,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                     ku::tmem_ld_32dp32bNx<B_EPI_SPLITKV>(tmem_cols::O + k*B_EPI_SPLITKV, o);
                     cutlass::arch::fence_view_async_tmem_load();
                     if (k == (D_V/2)/B_EPI_SPLITKV-1) {
+                        ku::tcgen05_before_thread_sync();
                         smem.bar_tOut_empty.arrive(0u);
                     }
                     CUTE_UNROLL
@@ -413,7 +434,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
         cutlass::arch::warpgroup_reg_dealloc<80>();
         RingBufferState rs;
 
-        if constexpr (!IS_DECODE) {
+        if constexpr (!RAW_KV) {
             const int warp_idx = cutlass::canonical_warp_idx();    // Using `warp_idx` without `__shfl_sync` is faster
             if (elect_one_sync()) {
                 // KV fetching threads
@@ -448,14 +469,15 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                         CUTE_UNROLL
                         for (int local_row = 0; local_row < NUM_ROWS_PER_THREAD/4; local_row += 1) {
                             int row = (warp_idx-4)*8 + (local_row/2)*(4*8) + (local_row%2)*4;
-                            int4 indices = *(int4*)(cur_indices+local_row*4);
+                            const int* ids = cur_indices + local_row*4;
+                            int4 indices = make_int4(ids[0], ids[1], ids[2], ids[3]);
                             if constexpr (KIMI) {
-                                // Never gather beyond the live prefix, even in a partial tile.
-                                int* ids = reinterpret_cast<int*>(&indices);
-                                CUTE_UNROLL
-                                for (int j = 0; j < 4; ++j)
-                                    if (k*B_TOPK + row + j >= args.topk_length ||
-                                        unsigned(ids[j]) >= unsigned(params.s_kv)) ids[j] = -1;
+                                // Reject masked/tail slots before TMA, including NaN payloads.
+                                auto safe = [&](int j) {
+                                    return k*B_TOPK + row + j < args.topk_length &&
+                                           unsigned(ids[j]) < unsigned(params.s_kv) ? ids[j] : -1;
+                                };
+                                indices = make_int4(safe(0), safe(1), safe(2), safe(3));
                             }
                             CUTE_UNROLL
                             for (int local_col = 0; local_col < (D_K/64)/2; ++local_col) {
@@ -468,7 +490,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                                     &tma_params.tensor_map_kv,
                                     smem.bar_KV_full[k_buf_idx],
                                     smem.k_stage(k_buf_idx) + row*64 + local_col*64*B_TOPK,
-                                    local_col*64 + cta_idx*256,
+                                    local_col*64 + cta_idx*(D_V/2),
                                     gather_ids,
                                     cache_hint
                                 );
@@ -479,6 +501,55 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                 });
             }
                 
+        } else if constexpr (PAGED_656) {
+            // Eight lanes per row. Each lane expands eight E4M3 bytes per
+            // 64-column slab. The two FP32 scales each cover two slabs.
+            const int group = idx_in_warpgroup / 8;
+            const int col = (idx_in_warpgroup % 8) * 8;
+            run_outer_loop([&](const OuterloopArgs &args) {
+                CUTE_NO_UNROLL
+                for (int k = args.start_block_idx; k < args.end_block_idx; ++k) {
+                    auto [stage, phase] = rs.get<NUM_K_BUFS>();
+                    auto [raw, raw_phase] = rs.get<NUM_RAW_K_BUFS>();
+                    auto [idx, idx_phase] = rs.get<NUM_INDEX_BUFS>();
+                    smem.bar_valid_coord_scales_full[idx].wait(idx_phase);
+                    smem.bar_raw_KV_full[raw].wait(raw_phase);
+                    smem.bar_KV_empty[stage].wait(phase^1);
+                    if (stage == 2) smem.bar_tQ_full.wait(args.outer_loop_phase);
+                    auto dst = make_tensor(make_smem_ptr(smem.k_stage(stage)),
+                        ku::make_umma_canonical_k_major_layout<B_TOPK, D_K/2, 128>());
+                    CUTE_UNROLL
+                    for (int row = group; row < B_TOPK; row += 16) {
+                        const float2 scales = smem.scales[idx][row];
+                        CUTE_UNROLL
+                        for (int slab = 0; slab < RAW_COLS/64; ++slab) {
+                            const int off = slab * 64 + col;
+                            const auto* src = smem.K_raw[raw].data() + row * RAW_COLS + off;
+                            const uint64_t packed = *reinterpret_cast<const uint64_t*>(src);
+                            const float scale = slab < 2 ? scales.x : scales.y;
+                            alignas(16) nv_bfloat162 pairs[4];
+                            CUTE_UNROLL
+                            for (int j = 0; j < 4; ++j) {
+                                ku::nve4m3x2 fp8_pair;
+                                fp8_pair.__x = static_cast<unsigned short>(packed >> (16*j));
+                                float2 vals = static_cast<float2>(fp8_pair);
+                                pairs[j] = __floats2bfloat162_rn(vals.x * scale, vals.y * scale);
+                            }
+                            ku::st_shared(&dst(row, off), *reinterpret_cast<__int128_t*>(pairs));
+                        }
+                        // Only CTA 1 supplies the 64 RoPE features. The peer's
+                        // fifth slab contributes zero in the dual QK reduction.
+                        if (cta_idx == 0)
+                            ku::st_shared(&dst(row, RAW_COLS + col), static_cast<__int128_t>(0));
+                    }
+                    fence_view_async_shared();
+                    __syncwarp();
+                    smem.bar_valid_coord_scales_empty[idx].arrive();
+                    smem.bar_raw_KV_empty[raw].arrive();
+                    if (elect_one_sync()) smem.bar_KV_full[stage].arrive(0u);
+                    rs.update();
+                }
+            });
         } else {
             // 8 threads per token
             struct IsCTA0 {};
@@ -584,7 +655,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                     auto [k_buf_idx, k_bar_phase] = rs.offset_by(rs_offset).get<NUM_K_BUFS>();
                     auto [_, bar_phase] = rs.offset_by(rs_offset).get<1>();
                     smem.bar_P_empty.wait(bar_phase^1);
-                    if constexpr (IS_PREFILL) {
+                    if constexpr (!RAW_KV) {
                         smem.bar_KV_full[k_buf_idx].arrive_and_expect_tx(B_TOPK*D_K*sizeof(bf16));
                     } else {
                         // RoPE only
@@ -643,7 +714,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                 ku::umma_arrive_multicast_2x1SM_noelect(smem.bar_tOut_full, 1|2);
             });
         } else if (warp_idx == 8 && cta_idx == 1 && elect_one_sync()) {
-            if constexpr (IS_DECODE) {
+            if constexpr (RAW_KV) {
                 // KV RoPE fetching warp
                 run_outer_loop([&](const OuterloopArgs &args) {
                     CUTE_NO_UNROLL
@@ -652,13 +723,21 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                         auto [k_buf_idx, k_bar_phase] = rs.get<NUM_K_BUFS>();
                         smem.bar_valid_coord_scales_full[index_buf_idx].wait(index_bar_phase);
                         smem.bar_KV_empty[k_buf_idx].wait(k_bar_phase^1);
+                        if constexpr (PAGED_656) {
+                            if (k_buf_idx == 2) smem.bar_tQ_full.wait(args.outer_loop_phase);
+                        }
+                        const CUtensorMap* rope_map = &tma_params.tensor_map_kv_rope;
+                        if constexpr (IS_DECODE) {
+                            if (block_idx >= args.num_orig_kv_blocks)
+                                rope_map = &tma_params.tensor_map_extra_kv_rope;
+                        }
                         CUTE_UNROLL
                         for (int row = 0; row < B_TOPK; row += 4) {
                             int4 cur_indices = *(int4*)(smem.tma_coord[index_buf_idx] + row);
                             ku::tma_gather4_cta_group_2<true>(
-                                block_idx >= args.num_orig_kv_blocks ? &tma_params.tensor_map_extra_kv_rope : &tma_params.tensor_map_kv_rope,
+                                rope_map,
                                 smem.bar_KV_full[k_buf_idx],
-                                smem.k_stage(k_buf_idx) + (D_NOPE-D_K/2)*B_TOPK + row*D_ROPE,
+                                smem.k_stage(k_buf_idx) + (D_K/2-D_ROPE)*B_TOPK + row*D_ROPE,
                                 0,
                                 cur_indices,
                                 (int64_t)TMA::CacheHintSm90::EVICT_LAST
@@ -671,7 +750,38 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
             }
         } else if (warp_idx == 9) {
             // KV validness loading warp (for prefill), Indices transformation warp (for decode, Responsible for generating: TMA coordinates, scale factors, and valid masks)
-            if constexpr (IS_PREFILL) {
+            if constexpr (PAGED_656) {
+                run_outer_loop([&](const OuterloopArgs &args) {
+                    const int* ids = params.indices + args.s_q_idx * params.stride_indices_s_q;
+                    CUTE_NO_UNROLL
+                    for (int k = args.start_block_idx; k < args.end_block_idx; ++k) {
+                        auto [idx, phase] = rs.get<NUM_INDEX_BUFS>();
+                        smem.bar_valid_coord_scales_empty[idx].wait(phase^1);
+                        CUTE_UNROLL
+                        for (int half_tile = 0; half_tile < 2; ++half_tile) {
+                            const int row = half_tile*32 + lane_idx;
+                            const int pos = k*B_TOPK + row;
+                            const int slot = __ldg(ids + pos);
+                            const bool valid = pos < args.topk_length && unsigned(slot) < unsigned(params.s_kv);
+                            int coord = -1;
+                            float2 scales = make_float2(0.f, 0.f);
+                            if (valid) {
+                                const int page = slot / params.page_size;
+                                coord = slot + page * (params.page_pitch - params.page_size);
+                                const uint8_t* rec = params.records + size_t(coord) * KIMI_RECORD_BYTES;
+                                scales = __ldg(reinterpret_cast<const float2*>(rec + D_NOPE) + cta_idx);
+                            }
+                            smem.tma_coord[idx][row] = coord;
+                            smem.scales[idx][row] = scales;
+                            const unsigned mask = __ballot_sync(0xffffffffu, valid);
+                            if (lane_idx == 0)
+                                reinterpret_cast<unsigned*>(smem.is_k_valid[idx])[half_tile] = mask;
+                        }
+                        smem.bar_valid_coord_scales_full[idx].arrive();
+                        rs.update();
+                    }
+                });
+            } else if constexpr (IS_PREFILL) {
                 if (lane_idx < B_TOPK/8) {
                     run_outer_loop([&](const OuterloopArgs &args) {
                         int* gIndices = params.indices + args.s_q_idx*params.stride_indices_s_q;
@@ -768,7 +878,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                 });
             }
         } else if (warp_idx >= 10 && elect_one_sync()) {
-            if constexpr (IS_PREFILL) {
+            if constexpr (!RAW_KV) {
                 if (warp_idx == 10 && !KIMI) {
                     // CLC Producer thread
                     run_outer_loop([&](const OuterloopArgs &args) {
@@ -788,7 +898,11 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                         auto [index_buf_idx, index_bar_phase] = rs.get<NUM_INDEX_BUFS>();
                         smem.bar_valid_coord_scales_full[index_buf_idx].wait(index_bar_phase);
                         smem.bar_raw_KV_empty[raw_k_buf_idx].wait(raw_k_bar_phase^1);
-
+                        const CUtensorMap* nope_map = &tma_params.tensor_map_kv_nope;
+                        if constexpr (IS_DECODE) {
+                            if (block_idx >= args.num_orig_kv_blocks)
+                                nope_map = &tma_params.tensor_map_extra_kv_nope;
+                        }
                         int4 nxt_indices = *(int4*)(smem.tma_coord[index_buf_idx] + (warp_idx == 10 ? 0 : 4));
                         CUTE_UNROLL
                         for (int row = (warp_idx == 10 ? 0 : 4); row < B_TOPK; row += 8) {
@@ -796,16 +910,16 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                             if (row+8 < B_TOPK)
                                 nxt_indices = *(int4*)(smem.tma_coord[index_buf_idx] + row + 8);
                             ku::tma_gather4(
-                                block_idx >= args.num_orig_kv_blocks ? &tma_params.tensor_map_extra_kv_nope : &tma_params.tensor_map_kv_nope,
+                                nope_map,
                                 smem.bar_raw_KV_full[raw_k_buf_idx],
-                                smem.K_raw[raw_k_buf_idx].data() + row*(D_K/2),
-                                cta_idx*(D_K/2),
+                                smem.K_raw[raw_k_buf_idx].data() + row*RAW_COLS,
+                                cta_idx*RAW_COLS,
                                 cur_indices,
                                 (int64_t)TMA::CacheHintSm90::EVICT_LAST
                             );
                         }
                         if (warp_idx == 10) {
-                            smem.bar_raw_KV_full[raw_k_buf_idx].arrive_and_expect_tx(B_TOPK*(D_K/2)*sizeof(fp8_e4m3));
+                            smem.bar_raw_KV_full[raw_k_buf_idx].arrive_and_expect_tx(B_TOPK*RAW_COLS*sizeof(fp8_e4m3));
                         }
                         smem.bar_valid_coord_scales_empty[index_buf_idx].arrive();
                         rs.update();
@@ -891,7 +1005,9 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                 }
 
                 // Rescale O
-                if (k > 0 && should_scale_o) {
+                // The first tile of a split may have a nonzero absolute index.
+                // Its PV uses ScaleOut::Zero, so no O accumulator exists yet.
+                if (k > args.start_block_idx && should_scale_o) {
                     ku::tcgen05_after_thread_sync();
                     rescale_O<D_V, 32, tmem_cols::O>(scale_for_old);
                     ku::tcgen05_before_thread_sync();
@@ -936,7 +1052,7 @@ KernelTemplate<FWD_MODE, D_QK>::sparse_attn_fwd_kernel_devfunc(const ArgT &param
                     int out_row = KIMI ? args.s_q_idx * int(gridDim.y) + int(blockIdx.y) : args.s_q_idx;
                     int global_index = out_row*params.h_q + head_idx;
                     if (head_idx < LIVE_HEADS) {
-                        params.max_logits[global_index] = real_mi*CUDART_LN2_F;
+                        if constexpr (!PAGED_656) params.max_logits[global_index] = real_mi*CUDART_LN2_F;
                         params.lse[global_index] = cur_lse;
                     }
                 } else {
@@ -976,8 +1092,8 @@ flash_fwd_splitkv_mla_fp8_sparse_kernel(__grid_constant__ const typename Kernel:
     Kernel::sparse_attn_fwd_kernel_devfunc(params, tma_params);
 }
 
-template<FwdMode FWD_MODE, int D_QK>
-void KernelTemplate<FWD_MODE, D_QK>::run(const ArgT& params) {
+template<FwdMode FWD_MODE, int D_QK, bool PAGED_656>
+void KernelTemplate<FWD_MODE, D_QK, PAGED_656>::run(const ArgT& params) {
     static_assert(D_QK == 576 || D_QK == 512);
 
     KU_ASSERT(params.h_kv == 1);
@@ -1001,7 +1117,7 @@ void KernelTemplate<FWD_MODE, D_QK>::run(const ArgT& params) {
     } else {
         tensor_map_q = ku::make_tensor_map(
             {64ul, LIVE_HEADS, 2ul, (D_Q/64ul)/2ul, (unsigned long)params.s_q},
-            ku::make_stride_helper<int>({params.stride_q_h_q, 256, 64, params.stride_q_s_q}, sizeof(bf16)),
+            ku::make_stride_helper<int>({params.stride_q_h_q, D_V/2, 64, params.stride_q_s_q}, sizeof(bf16)),
             {64, H_Q/2, 2, (D_Q/64)/2, 1},
             params.q,
             CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
@@ -1012,7 +1128,21 @@ void KernelTemplate<FWD_MODE, D_QK>::run(const ArgT& params) {
 
     CUtensorMap tensor_map_kv;
     CUtensorMap tensor_map_kv_nope, tensor_map_kv_rope, tensor_map_extra_kv_nope = {}, tensor_map_extra_kv_rope = {};
-    if constexpr (IS_DECODE) {
+    if constexpr (PAGED_656) {
+        // The backing storage can have whole-record gaps between pages.
+        // The last page need not contain trailing padding.
+        const uint64_t slots = uint64_t(params.s_kv / params.page_size - 1) *
+                               params.page_pitch + params.page_size;
+        tensor_map_kv_nope = ku::make_tensor_map(
+            {D_NOPE, slots}, {KIMI_RECORD_BYTES}, {RAW_COLS, 1}, params.records,
+            CU_TENSOR_MAP_DATA_TYPE_UINT8, CU_TENSOR_MAP_SWIZZLE_NONE,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+        tensor_map_kv_rope = ku::make_tensor_map(
+            {D_ROPE, slots}, {KIMI_RECORD_BYTES}, {D_ROPE, 1},
+            params.records + D_NOPE + 4*sizeof(float),
+            CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    } else if constexpr (IS_DECODE) {
         auto get_kv_tensormap = [&](bool is_extra, void* k_ptr, int num_blocks, int64_t stride_kv_block, int64_t stride_kv_row) -> std::pair<CUtensorMap, CUtensorMap> {
             KU_ASSERT((int64_t)k_ptr % 16 == 0, "The base address of %sk_ptr (%p) must be 16B aligned for sparse fp8 attention on sm100f", is_extra?"extra_":"", k_ptr);
             KU_ASSERT(stride_kv_block % TMA_K_STRIDE_FOR_DECODING == 0, "%sk_cache.stride(0) (%ld) must be a multiple of %d. Padding might be necessary", is_extra?"extra_":"", stride_kv_block, TMA_K_STRIDE_FOR_DECODING);
@@ -1089,7 +1219,9 @@ void KernelTemplate<FWD_MODE, D_QK>::run(const ArgT& params) {
     }
 
     TmaParams tma_params;
-    if constexpr (IS_DECODE) {
+    if constexpr (PAGED_656) {
+        tma_params = {tensor_map_q, tensor_map_o, tensor_map_kv_nope, tensor_map_kv_rope};
+    } else if constexpr (IS_DECODE) {
         tma_params = {
             tensor_map_q,
             tensor_map_o,
@@ -1107,7 +1239,9 @@ void KernelTemplate<FWD_MODE, D_QK>::run(const ArgT& params) {
         };
     }
     
-    auto kernel = IS_PREFILL ? &sparse_attn_fwd_for_small_topk_kernel<KernelTemplate<FWD_MODE, D_QK>> : &flash_fwd_splitkv_mla_fp8_sparse_kernel<KernelTemplate<FWD_MODE, D_QK>>;
+    using ThisKernel = KernelTemplate<FWD_MODE, D_QK, PAGED_656>;
+    auto kernel = IS_PREFILL ? &sparse_attn_fwd_for_small_topk_kernel<ThisKernel>
+                             : &flash_fwd_splitkv_mla_fp8_sparse_kernel<ThisKernel>;
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 

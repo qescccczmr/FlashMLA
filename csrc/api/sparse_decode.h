@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "kimi_h96.h"
 
 #include "params.h"
 
@@ -197,7 +198,8 @@ sparse_attn_decode_interface(
 ) {
     using bf16 = cutlass::bfloat16_t;
 
-    // Check the architecture
+    KU_CHECK_DEVICE(q);
+    at::cuda::CUDAGuard device_guard{q.device()};
     Arch arch = Arch();
 
     KU_CHECK_NDIM(q, 4);
@@ -244,7 +246,6 @@ sparse_attn_decode_interface(
     }
 
     // Check device
-    KU_CHECK_DEVICE(q);
     KU_CHECK_DEVICE(kv);
     KU_CHECK_DEVICE(indices);
     KU_CHECK_DEVICE(topk_length);
@@ -304,12 +305,19 @@ sparse_attn_decode_interface(
         }
     }
     KU_CHECK_SHAPE(indices, b, s_q, topk);
+    if (h_q == 96) {
+        TORCH_CHECK(arch.is_sm100f() && d_qk == 576, "H96 decode requires SM100f and D576");
+        TORCH_CHECK(!have_attn_sink && !have_extra_kcache && !have_extra_topk_length,
+                    "H96 decode does not support attention sinks or extra KV");
+        TORCH_CHECK(!tile_scheduler_metadata && !num_splits,
+                    "H96 decode builds no scheduler metadata; use a fresh metadata object");
+        return kimi_h96::paged_decode(q, kv, indices, topk_length, sm_scale, arch.num_sms);
+    }
     KU_CHECK_SHAPE(topk_length, b);
     KU_CHECK_SHAPE(attn_sink, h_q);
     KU_CHECK_SHAPE(extra_indices, b, s_q, extra_topk);
     KU_CHECK_SHAPE(extra_topk_length, b);
 
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
     auto opts = q.options();
 
     at::Tensor out = torch::empty({b, s_q, h_q, d_v}, opts);

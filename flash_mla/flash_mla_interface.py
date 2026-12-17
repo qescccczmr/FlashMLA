@@ -78,6 +78,9 @@ def flash_mla_with_kvcache(
         cache_seqlens: (batch_size), torch.int32. Can be None when sparse attention is used.
         head_dim_v: Head_dim of v. Must be 512
         sched_meta: FlashMLASchedMeta, return by get_mla_metadata. You may reuse the same sched_meta across different invocations, but only when the tensor shapes and the values of cache_seqlens, topk_length, and extra_topk_length remain the same.
+                SM100f H96/D576 sparse decode uses a static grid. Reuse the metadata
+                object for the same shape even if the live prefix lengths change.
+                It does not allocate a tile scheduler or split-count tensor.
         num_splits_placeholder: must be "None" (to be compatible with the old interface).
         softmax_scale: float. The scaling of QK^T before applying softmax. Default to 1 / sqrt(head_dim_k).
         causal: bool. Whether to apply causal attention mask. Only valid for dense attention
@@ -89,6 +92,13 @@ def flash_mla_with_kvcache(
         extra_k_cache and extra_indices_in_kvcache: If provided, will attend to these extra tokens in addition to those in k_cache and indices_in_kvcache. Their format requirements are the same as k_cache and indices_in_kvcache respectively.
         topk_length/extra_topk_length: (batch_size, ), torch.int32. If provided, only the leftmost topk_length indices will be processed. Useful when the actual topk for different queries are different so that we can save some computation, compared to masking.
     
+    Experimental SM100f H96/D576 sparse decode:
+        Requires contiguous BF16 q and contiguous int32 physical indices, a positive
+        capacity divisible by 64, and the 656-byte format below. Page strides must
+        be integral multiples of 656 bytes. topk_length may be [B] or [B, S].
+        Each length counts positions in the prefix, including any -1 holes.
+        Attention sinks and extra KV are unsupported.
+
     For DeepSeek V3, DeepSeek V3.1, and DeepSeek V3.2:
         head_dim should be 576 while head_dim_v should be 512.
         In FP8+sparse mode, each token's KV cache is 656 Bytes, structured as:
@@ -183,7 +193,8 @@ def flash_mla_sparse_fwd(
     topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Sparse attention prefill kernel
+    Sparse attention prefill kernel. SM100f H96/D576 also accepts flat BF16
+    decode rows with a single latent KV head, no sinks and capacity aligned to 64.
 
     Args:
         q: [s_q, h_q, d_qk], bfloat16

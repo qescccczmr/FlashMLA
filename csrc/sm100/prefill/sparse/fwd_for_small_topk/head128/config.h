@@ -13,10 +13,10 @@ namespace sm100::fwd_for_small_topk::head128 {
 
 using namespace cute;
 
-template<SparseAttnFwdMode FWD_MODE, int D_QK>
+template<SparseAttnFwdMode FWD_MODE, int D_QK, bool PAGED_656 = false>
 struct KernelTemplate {
 
-using ArgT = SparseFwdArgT<FWD_MODE>;
+using ArgT = std::conditional_t<PAGED_656, KimiPagedParams, SparseFwdArgT<FWD_MODE>>;
 static constexpr bool IS_DECODE = is_decode_v<FWD_MODE>;
 static constexpr bool IS_PREFILL = !IS_DECODE;
 using fp8_e4m3 = cutlass::float_e4m3_t;
@@ -38,17 +38,21 @@ struct TmaParamsForDecode {
     CUtensorMap tensor_map_extra_kv_rope;
 };
 
-using TmaParams = std::conditional_t<
-    IS_DECODE,
-    TmaParamsForDecode,
-    TmaParamsForPrefill
->;
+struct TmaParamsForKimi {
+    CUtensorMap tensor_map_q, tensor_map_o;
+    CUtensorMap tensor_map_kv_nope, tensor_map_kv_rope;
+};
+
+using TmaParams = std::conditional_t<PAGED_656, TmaParamsForKimi,
+    std::conditional_t<IS_DECODE, TmaParamsForDecode, TmaParamsForPrefill>>;
 
 static constexpr bool KIMI = IS_PREFILL && D_QK == 576;
 static_assert(D_QK == 512 || KIMI);
-static constexpr int LIVE_HEADS = KIMI ? 96 : 128;
+static_assert(!PAGED_656 || KIMI);
+static constexpr bool RAW_KV = IS_DECODE || PAGED_656;
+static constexpr int LIVE_HEADS = KIMI ? KIMI_HEADS : 128;
 // Two 320-wide fragments: [0:256, zero] and [256:512, RoPE].
-// Q overlaps by 64 columns; only the K descriptor zero-fills the duplicate.
+// Q overlaps by 64 columns. The K producer zeroes the duplicate in CTA 0.
 
 static constexpr int D_Q = KIMI ? 640 : D_QK;
 static constexpr int D_K = D_Q;
@@ -56,17 +60,18 @@ static constexpr int D_V = 512;
 static constexpr float MAX_INIT_VAL = -1e30;    // We use this number as the initial value for mi (max logits) to avoid -inf - (-inf) = nan
 
 static constexpr int H_Q = 128;    // For 2 CTAs
-static constexpr int B_TOPK = 64; // For 2 CTAs
+static constexpr int B_TOPK = KIMI_TOPK_TILE; // For 2 CTAs
 static constexpr int NUM_THREADS = 128*4;
 static constexpr int NUM_WORKER_THREADS = IS_PREFILL ? (128 + 4 + (B_TOPK/8) + 1 + 128)*2 + 1 : (128 + 128 + 1 + 32 + 2 + 128)*2;
 
-// For non-decode mode, we have 4 (half-)KV buffers
-// For decode mode, we have 3 (half-)KV buffers with two raw KV buffers
+// H96 aliases its third K stage onto Q after UTCCP. Both cache
+// formats use 256 raw NoPE bytes per CTA (MODEL1 includes padding).
 static constexpr int NUM_K_BUFS = (KIMI || IS_DECODE) ? 3 : 4;
-static constexpr int NUM_RAW_K_BUFS = IS_DECODE ? 2 : 0;
-static constexpr int NUM_INDEX_BUFS = IS_DECODE ? 4 : 4;
+static constexpr int NUM_RAW_K_BUFS = RAW_KV ? 2 : 0;
+static constexpr int RAW_COLS = 256;
+static constexpr int NUM_INDEX_BUFS = 4;
 
-static constexpr int D_NOPE = 448;
+static constexpr int D_NOPE = KIMI ? 512 : 448;
 static constexpr int D_ROPE = 64;
 static constexpr int TMA_K_STRIDE_FOR_DECODING = D_NOPE + 2*D_ROPE;
 static constexpr int NUM_SCALES_EACH_TOKEN = 8; // 7 scales + 1 padding
@@ -79,8 +84,8 @@ static_assert((H_Q/2)*D_Q*sizeof(bf16) >= NUM_EPI_SPLITKV_BUFS*(H_Q/2)*(B_EPI_SP
 // Tensor memory columns
 struct tmem_cols {
     //   0 ~ 256: Output accumulator
-    // 256 ~ 384: Q
-    // 384 ~ 448: P
+    // Q [256,416) for D576, [256,384) for D512
+    // P [448,512) for D576, [384,448) for D512
     static constexpr int O = 0;
     static constexpr int Q = 256;
     static constexpr int P = KIMI ? 448 : 384;
@@ -98,14 +103,15 @@ struct SharedMemoryPlan {
         }
         return K[stage].data();
     }
-    array_aligned<fp8_e4m3, B_TOPK*(D_K/2)> K_raw[NUM_RAW_K_BUFS];
+    array_aligned<fp8_e4m3, B_TOPK*RAW_COLS> K_raw[NUM_RAW_K_BUFS];
     array_aligned<bf16, (H_Q/2)*B_TOPK> S;
     float P_exchange[4][(H_Q/2/2)*(B_TOPK/2)];
     float rowwise_max_buf[128], rowwise_li_buf[128];
 
     CUTE_ALIGNAS(16) char is_k_valid[NUM_INDEX_BUFS][B_TOPK/8];
     CUTE_ALIGNAS(16) int tma_coord[NUM_INDEX_BUFS][B_TOPK];
-    CUTE_ALIGNAS(16) fp8_e8m0 scales[NUM_INDEX_BUFS][B_TOPK][NUM_SCALES_EACH_TOKEN/2];
+    using ScaleSlot = std::conditional_t<PAGED_656, float2, fp8_e8m0[NUM_SCALES_EACH_TOKEN/2]>;
+    CUTE_ALIGNAS(16) ScaleSlot scales[NUM_INDEX_BUFS][B_TOPK];
     
     transac_bar_t bar_sQ_full, bar_tQ_empty, bar_tQ_full;
     transac_bar_t bar_tOut_full, bar_tOut_empty;
@@ -125,6 +131,10 @@ struct SharedMemoryPlan {
     ku::CLCResponseObj clc_response_obj;
     array_aligned<uint32_t, 1> tmem_start_addr;
 };
+
+static_assert(!KIMI || (H_Q/2)*D_Q >= B_TOPK*(D_K/2));
+static_assert(!KIMI || sizeof(SharedMemoryPlan) <= 227 * 1024, "H96 exceeds SM100 dynamic SMEM budget");
+static_assert(!PAGED_656 || (D_K/2 == RAW_COLS + D_ROPE && D_NOPE == 2*RAW_COLS));
 
 using TiledMMA_P = decltype(make_tiled_mma(
     SM100_MMA_F16BF16_2x1SM_TS_NOELECT<bf16, bf16, float, H_Q, B_TOPK*2, UMMA::Major::K, UMMA::Major::K>{}
