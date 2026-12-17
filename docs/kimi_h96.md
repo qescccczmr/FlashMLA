@@ -93,6 +93,12 @@ Check ptxas register/spill and shared memory reports before benchmarking.
 Use matching KV precision, local lengths and graph mode, and include split
 merge time. Check DCP compaction and collective costs separately.
 
+## Physical B300 benchmark
+
+See [the H96 benchmark](../benchmark/kimi_h96_b300/README.md) for single-GPU
+and eight-GPU commands. The control uses two K stages. The production path
+retains three. Both use the same sparse loop, scheduler and split merge.
+
 ## PantheonSim B300 functional test
 
 [The workflow](../.github/workflows/kimi-h96-b300.yml) runs on a CPU-only
@@ -104,7 +110,8 @@ git submodule update --init csrc/cutlass
 bash tests/pantheonsim/run.sh
 ```
 
-The test builds the production D576 translation unit with shared cudart.
+The test builds the production D576 translation unit and the benchmark control
+with shared cudart. Each paged case runs on both pipelines.
 It checks that the PTX contains 2-CTA MMA, UTCCP and Gather4 and runs the
 assembled SM100f cubin on the `nvidia/b300` profile with the SASS engine.
 This avoids a PantheonSim PTX parser error on the nvcc 13.0 output.
