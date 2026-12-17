@@ -1,0 +1,51 @@
+name: Kimi H96 on simulated B300
+
+on:
+  push:
+    branches: [main, feat/sm100-kimi-h96-d576-2cta]
+    paths:
+      - '.github/workflows/kimi-h96-b300.yml'
+      - 'tests/pantheonsim/**'
+      - 'csrc/kerutils/**'
+      - 'csrc/sm100/**'
+      - 'csrc/*.h'
+      - 'csrc/cutlass'
+      - '.gitmodules'
+  pull_request:
+    paths:
+      - '.github/workflows/kimi-h96-b300.yml'
+      - 'tests/pantheonsim/**'
+      - 'csrc/kerutils/**'
+      - 'csrc/sm100/**'
+      - 'csrc/*.h'
+      - 'csrc/cutlass'
+      - '.gitmodules'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kimi-h96-b300-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out FlashMLA and pinned CUTLASS
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install CUDA and PantheonSim
+        uses: pantheongpu/pantheonsim@e8b5c809a7f925f39ed17cc79058f8a6438e6a80
+        with:
+          gpu: nvidia/b300
+          cuda-toolkit: '13.0'
+          build-tests: 'false'
+          huge-pages: 'false'
+          library-path: 'false'
+      - name: Compile the production kernel and compare with CPU attention
+        run: bash tests/pantheonsim/run.sh

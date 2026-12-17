@@ -92,3 +92,36 @@ compute-sanitizer --tool synccheck --error-exitcode 1 python -m pytest -q tests/
 Check ptxas register/spill and shared memory reports before benchmarking.
 Use matching KV precision, local lengths and graph mode, and include split
 merge time. Check DCP compaction and collective costs separately.
+
+## PantheonSim B300 functional test
+
+[The workflow](../.github/workflows/kimi-h96-b300.yml) runs on a CPU-only
+Ubuntu runner with CUDA 13.0. To repeat it on Linux with the CUDA toolkit
+and [PantheonSim](https://github.com/pantheongpu/pantheonsim) installed:
+
+```bash
+git submodule update --init csrc/cutlass
+bash tests/pantheonsim/run.sh
+```
+
+The test builds the production D576 translation unit with shared cudart.
+It checks that the PTX contains 2-CTA MMA, UTCCP and Gather4 and executes
+that PTX on the `nvidia/b300` profile. The C++ driver calls the same flat
+and paged kernel launchers and merge as the Torch binding. It skips the
+binding itself. It compares all 96 heads and all 512 output components
+with independent CPU attention over BF16 operands with FP64 accumulation.
+Absolute/relative tolerances are 0.015/0.02 for O and 0.002/0.002 for LSE
+and the flat path's peak. Non-finite values fail except for empty-row
+sentinels. The cache has two 64-slot pages with a poisoned record between
+them. Head 95 isolates the last RoPE feature.
+
+| Input | Capacity | Live prefix | Coverage |
+| --- | ---: | ---: | --- |
+| Flat BF16 and paged FP8 | 64 | 63 | Single cluster, masked tail, holes and invalid IDs |
+| Paged FP8 | 2048 | 0 | All splits empty, zero O and positive infinity LSE |
+| Paged FP8 | 2048 | 129 | Three active splits and five empty splits |
+| Paged FP8 | 2048 | 1025 | Seventeen tiles, third K stage, rescale and merge |
+
+PantheonSim completes some asynchronous operations immediately and its B300
+profile is uncalibrated. This check cannot establish timing, absence of races,
+or CUDA Graph behavior. Use the hardware tests and sanitizers above for those.
