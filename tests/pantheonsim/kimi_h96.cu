@@ -1,6 +1,7 @@
 // A small standalone caller for the same CUDA translation unit as FlashMLA.
 // No Torch, mock CUDA kernels or dependency on a physical GPU.
 #include <cuda_runtime.h>
+#include "../../benchmark/kimi_h96_b300/launch.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -157,31 +158,44 @@ void run(const Fixture& f, bool paged, int capacity, int live) {
     Buffer<uint8_t> cache(f.cache);
     Buffer<int> idx(ids), length(std::vector<int>{live});
     Buffer<float> lse(H), peak(H), part_lse(H * splits), part_peak(H * splits);
-    k::KimiPagedParams p{};
+    if (paged) {
+        for (int stages : {2, 3}) {
+            std::printf("  testing %d-stage K pipeline\n", stages);
+            CUDA_CHECKED(cudaMemset(out.ptr, 0xff, out.n * sizeof(Bf)));
+            CUDA_CHECKED(cudaMemset(lse.ptr, 0xff, lse.n * sizeof(float)));
+            CUDA_CHECKED(cudaMemset(partial.ptr, 0xff, partial.n * sizeof(Bf)));
+            CUDA_CHECKED(cudaMemset(part_lse.ptr, 0xff, part_lse.n * sizeof(float)));
+            const char* err = kimi_bench_launch(
+                stages, 1, Slots, Page, Pitch, capacity, Scale, q.ptr, cache.ptr, idx.ptr,
+                live == capacity ? nullptr : length.ptr, out.ptr, lse.ptr, partial.ptr,
+                part_lse.ptr, nullptr);
+            if (err) throw std::runtime_error(err);
+            CUDA_CHECKED(cudaDeviceSynchronize());
+            verify(f, ids, live, out.read(), lse.read(), {});
+        }
+        return;
+    }
+    SparseAttnFwdParams p{};
     p.s_q = 1; p.s_kv = Slots; p.h_q = H; p.h_kv = 1;
     p.d_qk = D; p.d_v = V; p.topk = capacity;
     p.sm_scale = Scale; p.sm_scale_div_log2 = Scale * 1.44269504089f;
-    p.q = q.ptr; p.kv = paged ? nullptr : kv.ptr;
+    p.q = q.ptr; p.kv = kv.ptr;
     p.indices = idx.ptr; p.topk_length = live == capacity ? nullptr : length.ptr;
     p.stride_q_s_q = H * D; p.stride_q_h_q = D;
     p.stride_kv_s_kv = p.stride_kv_h_kv = D;
     p.stride_indices_s_q = p.stride_indices_h_kv = capacity;
     p.out = splits == 1 ? out.ptr : partial.ptr;
     p.lse = splits == 1 ? lse.ptr : part_lse.ptr;
-    p.max_logits = paged ? nullptr : (splits == 1 ? peak.ptr : part_peak.ptr);
-    p.records = cache.ptr; p.page_size = Page; p.page_pitch = Pitch; p.rows_per_length = 1;
-    if (paged)
-        k::run_kimi_paged(p);
-    else
-        k::run_fwd_for_small_topk_phase1_kernel<SparseAttnFwdMode::Prefill, 576>(p);
+    p.max_logits = splits == 1 ? peak.ptr : part_peak.ptr;
+    k::run_fwd_for_small_topk_phase1_kernel<SparseAttnFwdMode::Prefill, 576>(p);
     CUDA_CHECKED(cudaGetLastError());
     CUDA_CHECKED(cudaDeviceSynchronize());
     if (splits > 1) {
-        k::merge_kimi(p, splits, out.ptr, paged ? nullptr : peak.ptr, lse.ptr);
+        k::merge_kimi(p, splits, out.ptr, peak.ptr, lse.ptr);
         CUDA_CHECKED(cudaGetLastError());
         CUDA_CHECKED(cudaDeviceSynchronize());
     }
-    verify(f, ids, live, out.read(), lse.read(), paged ? std::vector<float>{} : peak.read());
+    verify(f, ids, live, out.read(), lse.read(), peak.read());
 }
 } // namespace
 
@@ -201,7 +215,7 @@ int main() {
         run(f, true, 2048, 256);   // compact DCP prefix, four full tiles
         run(f, true, 2048, 1025);  // 17 tiles over 8 splits, first uses Q as K stage 2
         run(f, true, 2048, 2048);  // no length tensor, four tiles per split wrap the K ring
-        std::puts("PASS Kimi H96 B300 (7 cases)");
+        std::puts("PASS Kimi H96 B300 (7 inputs, 13 comparisons)");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());

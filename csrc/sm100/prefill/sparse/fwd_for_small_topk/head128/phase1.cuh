@@ -19,9 +19,9 @@ namespace sm100::fwd_for_small_topk::head128 {
 using namespace cute;
 using FwdMode = SparseAttnFwdMode;
 
-template<FwdMode FWD_MODE, int D_QK, bool PAGED_656>
+template<FwdMode FWD_MODE, int D_QK, bool PAGED_656, int KIMI_STAGES>
 __device__ void
-KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const ArgT &params, const TmaParams &tma_params) {
+KernelTemplate<FWD_MODE, D_QK, PAGED_656, KIMI_STAGES>::sparse_attn_fwd_kernel_devfunc(const ArgT &params, const TmaParams &tma_params) {
 #ifdef KERUTILS_ENABLE_SM100A
     // H96 launches (2*rows, splits, 1), with one static job per cluster.
     // Cluster shape: [2, 1, 1]
@@ -467,7 +467,7 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
                             );
                         }
                         smem.bar_KV_empty[k_buf_idx].wait(k_bar_phase^1);
-                        if constexpr (KIMI) {
+                        if constexpr (ALIAS_Q) {
                             if (k_buf_idx == 2) smem.bar_tQ_full.wait(args.outer_loop_phase);
                         }
 
@@ -520,7 +520,9 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
                     smem.bar_valid_coord_scales_full[idx].wait(idx_phase);
                     smem.bar_raw_KV_full[raw].wait(raw_phase);
                     smem.bar_KV_empty[stage].wait(phase^1);
-                    if (stage == 2) smem.bar_tQ_full.wait(args.outer_loop_phase);
+                    if constexpr (ALIAS_Q) {
+                        if (stage == 2) smem.bar_tQ_full.wait(args.outer_loop_phase);
+                    }
                     auto dst = make_tensor(make_smem_ptr(smem.k_stage(stage)),
                         ku::make_umma_canonical_k_major_layout<B_TOPK, D_K/2, 128>());
                     CUTE_UNROLL
@@ -728,7 +730,7 @@ KernelTemplate<FWD_MODE, D_QK, PAGED_656>::sparse_attn_fwd_kernel_devfunc(const 
                         auto [k_buf_idx, k_bar_phase] = rs.get<NUM_K_BUFS>();
                         smem.bar_valid_coord_scales_full[index_buf_idx].wait(index_bar_phase);
                         smem.bar_KV_empty[k_buf_idx].wait(k_bar_phase^1);
-                        if constexpr (PAGED_656) {
+                        if constexpr (ALIAS_Q) {
                             if (k_buf_idx == 2) smem.bar_tQ_full.wait(args.outer_loop_phase);
                         }
                         const CUtensorMap* rope_map = &tma_params.tensor_map_kv_rope;
@@ -1098,8 +1100,8 @@ flash_fwd_splitkv_mla_fp8_sparse_kernel(__grid_constant__ const typename Kernel:
     Kernel::sparse_attn_fwd_kernel_devfunc(params, tma_params);
 }
 
-template<FwdMode FWD_MODE, int D_QK, bool PAGED_656>
-void KernelTemplate<FWD_MODE, D_QK, PAGED_656>::run(const ArgT& params) {
+template<FwdMode FWD_MODE, int D_QK, bool PAGED_656, int KIMI_STAGES>
+void KernelTemplate<FWD_MODE, D_QK, PAGED_656, KIMI_STAGES>::run(const ArgT& params) {
     static_assert(D_QK == 576 || D_QK == 512);
 
     KU_ASSERT(params.h_kv == 1);
@@ -1245,7 +1247,7 @@ void KernelTemplate<FWD_MODE, D_QK, PAGED_656>::run(const ArgT& params) {
         };
     }
     
-    using ThisKernel = KernelTemplate<FWD_MODE, D_QK, PAGED_656>;
+    using ThisKernel = KernelTemplate<FWD_MODE, D_QK, PAGED_656, KIMI_STAGES>;
     auto kernel = IS_PREFILL ? &sparse_attn_fwd_for_small_topk_kernel<ThisKernel>
                              : &flash_fwd_splitkv_mla_fp8_sparse_kernel<ThisKernel>;
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);

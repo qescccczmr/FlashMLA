@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/kimi-h96-b300.yml'
       - 'tests/pantheonsim/**'
+      - 'benchmark/kimi_h96_b300/**'
       - 'csrc/kerutils/**'
       - 'csrc/sm100/**'
       - 'csrc/*.h'
@@ -15,6 +16,7 @@ on:
     paths:
       - '.github/workflows/kimi-h96-b300.yml'
       - 'tests/pantheonsim/**'
+      - 'benchmark/kimi_h96_b300/**'
       - 'csrc/kerutils/**'
       - 'csrc/sm100/**'
       - 'csrc/*.h'
@@ -47,5 +49,5 @@ jobs:
           build-tests: 'false'
           huge-pages: 'false'
           library-path: 'false'
-      - name: Compile the production kernel and compare with CPU attention
+      - name: Check both K pipelines against CPU attention
         run: bash tests/pantheonsim/run.sh

@@ -13,7 +13,7 @@ namespace sm100::fwd_for_small_topk::head128 {
 
 using namespace cute;
 
-template<SparseAttnFwdMode FWD_MODE, int D_QK, bool PAGED_656 = false>
+template<SparseAttnFwdMode FWD_MODE, int D_QK, bool PAGED_656 = false, int KIMI_STAGES = 3>
 struct KernelTemplate {
 
 using ArgT = std::conditional_t<PAGED_656, KimiPagedParams, SparseFwdArgT<FWD_MODE>>;
@@ -66,7 +66,10 @@ static constexpr int NUM_WORKER_THREADS = IS_PREFILL ? (128 + 4 + (B_TOPK/8) + 1
 
 // H96 aliases its third K stage onto Q after UTCCP. Both cache
 // formats use 256 raw NoPE bytes per CTA (MODEL1 includes padding).
-static constexpr int NUM_K_BUFS = (KIMI || IS_DECODE) ? 3 : 4;
+// Only the standalone paged benchmark instantiates the two-stage control.
+static_assert(KIMI_STAGES == 3 || (PAGED_656 && KIMI_STAGES == 2));
+static constexpr int NUM_K_BUFS = KIMI ? KIMI_STAGES : (IS_DECODE ? 3 : 4);
+static constexpr bool ALIAS_Q = KIMI && NUM_K_BUFS == 3;
 static constexpr int NUM_RAW_K_BUFS = RAW_KV ? 2 : 0;
 static constexpr int RAW_COLS = 256;
 static constexpr int NUM_INDEX_BUFS = 4;
@@ -98,7 +101,7 @@ struct SharedMemoryPlan {
     // For a single static job Q is dead after UTCCP. O only writes after
     // the last PV has consumed K. No intervening CLC job may reload Q.
     __device__ bf16* k_stage(int stage) {
-        if constexpr (KIMI) {
+        if constexpr (ALIAS_Q) {
             if (stage == 2) return Q.data();
         }
         return K[stage].data();
