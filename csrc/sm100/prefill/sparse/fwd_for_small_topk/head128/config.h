@@ -44,10 +44,14 @@ using TmaParams = std::conditional_t<
     TmaParamsForPrefill
 >;
 
-static_assert(D_QK == 512);
+static constexpr bool KIMI = IS_PREFILL && D_QK == 576;
+static_assert(D_QK == 512 || KIMI);
+static constexpr int LIVE_HEADS = KIMI ? 96 : 128;
+// Two 320-wide fragments: [0:256, zero] and [256:512, RoPE].
+// Q overlaps by 64 columns; only the K descriptor zero-fills the duplicate.
 
-static constexpr int D_Q = D_QK;
-static constexpr int D_K = D_QK;
+static constexpr int D_Q = KIMI ? 640 : D_QK;
+static constexpr int D_K = D_Q;
 static constexpr int D_V = 512;
 static constexpr float MAX_INIT_VAL = -1e30;    // We use this number as the initial value for mi (max logits) to avoid -inf - (-inf) = nan
 
@@ -58,7 +62,7 @@ static constexpr int NUM_WORKER_THREADS = IS_PREFILL ? (128 + 4 + (B_TOPK/8) + 1
 
 // For non-decode mode, we have 4 (half-)KV buffers
 // For decode mode, we have 3 (half-)KV buffers with two raw KV buffers
-static constexpr int NUM_K_BUFS = IS_DECODE ? 3 : 4;
+static constexpr int NUM_K_BUFS = (KIMI || IS_DECODE) ? 3 : 4;
 static constexpr int NUM_RAW_K_BUFS = IS_DECODE ? 2 : 0;
 static constexpr int NUM_INDEX_BUFS = IS_DECODE ? 4 : 4;
 
@@ -79,12 +83,21 @@ struct tmem_cols {
     // 384 ~ 448: P
     static constexpr int O = 0;
     static constexpr int Q = 256;
-    static constexpr int P = 384;
+    static constexpr int P = KIMI ? 448 : 384;
+    static_assert(Q + D_Q/4 <= P && P + B_TOPK <= 512);
 };
 
 struct SharedMemoryPlan {
     array_aligned<bf16, (H_Q/2)*D_Q> Q; // Will be output for epilogue
-    array_aligned<bf16, B_TOPK*(D_K/2)> K[NUM_K_BUFS];
+    array_aligned<bf16, B_TOPK*(D_K/2)> K[KIMI ? 2 : NUM_K_BUFS];
+    // For a single static job Q is dead after UTCCP. O only writes after
+    // the last PV has consumed K. No intervening CLC job may reload Q.
+    __device__ bf16* k_stage(int stage) {
+        if constexpr (KIMI) {
+            if (stage == 2) return Q.data();
+        }
+        return K[stage].data();
+    }
     array_aligned<fp8_e4m3, B_TOPK*(D_K/2)> K_raw[NUM_RAW_K_BUFS];
     array_aligned<bf16, (H_Q/2)*B_TOPK> S;
     float P_exchange[4][(H_Q/2/2)*(B_TOPK/2)];

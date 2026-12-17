@@ -214,6 +214,42 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
         at::cuda::getCurrentCUDAStream().stream()
     };
 
+    // Flat BF16 cache. Each query row may belong to a different request.
+    if (h_q == 96) {
+        namespace k96 = sm100::fwd_for_small_topk::head128;
+        TORCH_CHECK(is_sm100f && d_qk == 576 && h_kv == 1,
+                    "H96 requires SM100f, D576 and one latent KV head");
+        TORCH_CHECK(!shared_topk && !prefix_q_per_request && !attn_sink.has_value(),
+                    "H96 does not support prefix mode or attention sinks");
+        TORCH_CHECK(s_q > 0 && s_kv > 0 && topk > 0 && topk % 64 == 0,
+                    "H96 requires positive sizes and topk divisible by 64");
+        TORCH_CHECK(q.device() == kv.device() && q.device() == indices.device() &&
+                    (!have_topk_length || topk_length->device() == q.device()),
+                    "All H96 tensors must be on one device");
+        TORCH_CHECK(q.is_contiguous() && kv.is_contiguous() && indices.is_contiguous() &&
+                    reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(indices.data_ptr()) % 32 == 0,
+                    "Expected contiguous H96 inputs with aligned Q/KV (16 B) and indices (32 B)");
+        TORCH_CHECK(q.numel() <= INT32_MAX && indices.numel() <= INT32_MAX,
+                    "H96 row offsets exceed int32");
+        const int splits = k96::kimi_splits(s_q, topk);
+        at::Tensor partial, partial_max, partial_lse;
+        if (splits > 1) {
+            partial = torch::empty({s_q, splits, h_q, d_v}, opts);
+            partial_max = torch::empty({s_q, splits, h_q}, opts.dtype(torch::kFloat));
+            partial_lse = torch::empty_like(partial_max);
+            params.out = reinterpret_cast<bf16*>(partial.data_ptr());
+            params.max_logits = partial_max.data_ptr<float>();
+            params.lse = partial_lse.data_ptr<float>();
+        }
+        k96::run_fwd_for_small_topk_phase1_kernel<SparseAttnFwdMode::Prefill, 576>(params);
+        if (splits > 1)
+            k96::merge_kimi(params, splits, reinterpret_cast<bf16*>(out.data_ptr()),
+                            max_logits.data_ptr<float>(), lse.data_ptr<float>());
+        return {out, max_logits, lse};
+    }
+
     std::vector<FwdFeatures> required_features;
     if (h_q == 64) {
         required_features.push_back(FwdFeatures::HEAD_64);
