@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run from any directory inside a Linux environment with the CUDA toolkit
-# and PantheonSim installed. Use the simulator's PTX path for reproducibility.
+# and PantheonSim installed. Run the compiled machine code on the B300 profile.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 build=$(mktemp -d)
@@ -27,7 +27,9 @@ for op in 'tcgen05.mma.cta_group::2' 'tcgen05.cp.cta_group::2' 'tile::gather4'; 
     echo "Found $op"
 done
 nvcc "${flags[@]}" tests/pantheonsim/kimi_h96.cu "$build/h96.o" -o "$build/kimi_h96"
-VGPU_SASS=0 timeout --kill-after=15s 12m vgpu run --gpu nvidia/b300 "$build/kimi_h96" \
+# The 0.2.3 PTX parser rejects an nvcc 13.0 mov in this translation unit.
+# Require the native instruction engine and log the selected cubin.
+VGPU_SASS=1 VGPU_SASS_LOG=1 timeout --kill-after=15s 12m vgpu run --gpu nvidia/b300 "$build/kimi_h96" \
     2>&1 | tee "$build/trace.log"
 # A launcher that swallows an error or skips execution cannot report success.
 grep -Fxq 'PASS Kimi H96 B300 (5 cases)' "$build/trace.log"

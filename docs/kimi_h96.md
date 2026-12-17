@@ -105,10 +105,11 @@ bash tests/pantheonsim/run.sh
 ```
 
 The test builds the production D576 translation unit with shared cudart.
-It checks that the PTX contains 2-CTA MMA, UTCCP and Gather4 and executes
-that PTX on the `nvidia/b300` profile. The C++ driver calls the same flat
-and paged kernel launchers and merge as the Torch binding. It skips the
-binding itself. It compares all 96 heads and all 512 output components
+It checks that the PTX contains 2-CTA MMA, UTCCP and Gather4 and runs the
+assembled SM100f cubin on the `nvidia/b300` profile with the SASS engine.
+This avoids a PantheonSim PTX parser error on the nvcc 13.0 output.
+The C++ driver calls the same flat and paged kernel launchers and merge
+as the Torch binding. It skips the binding itself. It compares all 96 heads and all 512 output components
 with independent CPU attention over BF16 operands with FP64 accumulation.
 Absolute/relative tolerances are 0.015/0.02 for O and 0.002/0.002 for LSE
 and the flat path's peak. Non-finite values fail except for empty-row
